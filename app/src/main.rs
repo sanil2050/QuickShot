@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod a11y;
+mod app_search;
 mod audio;
 mod bridge;
 mod browser_nav;

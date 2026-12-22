@@ -4,9 +4,9 @@ A fast, lightweight, safety-first **Windows AI desktop agent** built in **Rust**
 
 ## Demo Montage
 
-[Watch the final showcase montage (`media/QuickShot_Pro_Montage.mp4`)](media/QuickShot_Pro_Montage.mp4)
+[![Watch QuickShot AI Montage on YouTube](https://img.youtube.com/vi/Wi-pAqLitR4/maxresdefault.jpg)](https://youtu.be/Wi-pAqLitR4)
 
-<!-- GitHub renders MP4 files cleanly when opened via the link above or embedded on the repo page -->
+**[▶ Watch on YouTube](https://youtu.be/Wi-pAqLitR4)** · [Direct MP4 copy](media/QuickShot_Pro_Montage.mp4)
 
 ## Architecture
 

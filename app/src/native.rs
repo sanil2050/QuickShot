@@ -29,6 +29,39 @@ use windows::{
 
 pub const APP_NAMES: &[&str] = &["notepad", "calculator", "explorer", "paint", "chrome", "edge"];
 
+pub fn is_builtin_app(app: &str) -> bool {
+    launch_spec(app).is_ok()
+}
+
+/// Process-image hints for recognizing already-open or newly launched desktop apps
+/// discovered via Windows taskbar Search (never used to execute binaries directly).
+pub fn known_app_process_hint(app: &str) -> Option<&'static [&'static str]> {
+    match app.trim().to_ascii_lowercase().as_str() {
+        "excel" | "microsoft excel" => Some(&["excel.exe"]),
+        "word" | "microsoft word" => Some(&["winword.exe"]),
+        "powerpoint" | "microsoft powerpoint" => Some(&["powerpnt.exe"]),
+        "outlook" | "microsoft outlook" => Some(&["outlook.exe", "olk.exe"]),
+        "onenote" | "microsoft onenote" => Some(&["onenote.exe"]),
+        "teams" | "microsoft teams" => Some(&["ms-teams.exe", "teams.exe"]),
+        "vscode" | "vs code" | "visual studio code" => Some(&["code.exe"]),
+        "spotify" => Some(&["spotify.exe"]),
+        "discord" => Some(&["discord.exe"]),
+        "blender" => Some(&["blender.exe"]),
+        "krita" => Some(&["krita.exe"]),
+        "vlc" => Some(&["vlc.exe"]),
+        "firefox" => Some(&["firefox.exe"]),
+        "brave" => Some(&["brave.exe"]),
+        "obs" | "obs studio" => Some(&["obs64.exe"]),
+        "steam" => Some(&["steam.exe"]),
+        "notion" => Some(&["notion.exe"]),
+        "slack" => Some(&["slack.exe"]),
+        "telegram" => Some(&["telegram.exe"]),
+        "whatsapp" => Some(&["whatsapp.exe"]),
+        "capcut" => Some(&["capcut.exe"]),
+        _ => None,
+    }
+}
+
 pub fn is_browser_process(process: &str) -> bool {
     matches!(
         process.to_ascii_lowercase().as_str(),

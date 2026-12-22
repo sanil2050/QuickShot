@@ -149,6 +149,9 @@ enum Request {
     Scan(isize, Reply<Scan>),
     ExplorerScan(isize, Reply<ExplorerLayout>),
     WindowChromeScan(isize, Reply<WindowChromeLayout>),
+    TaskbarSearch(isize, Reply<UiElement>),
+    StartSearchApp(isize, String, Reply<(Option<UiElement>, Option<UiElement>)>),
+    PromotePoint(isize, i32, i32, Reply<Option<UiElement>>),
     AcquireFocus(WindowIdentity, Option<(i32, i32)>, Reply<Option<FocusedEditable>>),
     VerifyFocus(FocusedEditable, Reply<()>),
     Verify(isize, UiElement, Reply<()>),
@@ -201,6 +204,31 @@ pub fn scan_window_chrome(hwnd: isize) -> Result<WindowChromeLayout, String> {
         .map_err(|_| "Window chrome UI scan timed out")?
 }
 
+pub fn find_taskbar_search_button(tray_hwnd: isize) -> Result<UiElement, String> {
+    submit(|tx| Request::TaskbarSearch(tray_hwnd, tx))
+        .recv_timeout(TIMEOUT)
+        .map_err(|_| "Taskbar Search UI scan timed out")?
+}
+
+pub fn find_start_search_app_result(
+    search_hwnd: isize,
+    query: &str,
+) -> Result<(Option<UiElement>, Option<UiElement>), String> {
+    let q = query.to_string();
+    submit(|tx| Request::StartSearchApp(search_hwnd, q, tx))
+        .recv_timeout(TIMEOUT)
+        .map_err(|_| "Windows Search results scan timed out")?
+}
+
+/// If `(x, y)` sits on static Text/Control/Image inside a compact clickable button, link,
+/// menu item, or Chrome profile card, returns that enclosing clickable control so QuickShot
+/// clicks the real interactive control instead of dead label text.
+pub fn snap_point_to_clickable(hwnd: isize, x: i32, y: i32) -> Result<Option<UiElement>, String> {
+    submit(|tx| Request::PromotePoint(hwnd, x, y, tx))
+        .recv_timeout(Duration::from_millis(850))
+        .map_err(|_| "Clickable-control check timed out")?
+}
+
 pub fn verify_target(hwnd: isize, el: &UiElement) -> Result<(), String> {
     submit(|tx| Request::Verify(hwnd, el.clone(), tx))
         .recv_timeout(TIMEOUT)
@@ -236,15 +264,71 @@ pub fn verify_editable_still_focused(target: &FocusedEditable) -> Result<(), Str
 }
 
 pub fn resolve_element(id: usize) -> Result<UiElement, String> {
+    let hwnd = foreground_hwnd();
     let (_, els) = inspect_foreground_window()?;
-    els.into_iter()
+    let el = els
+        .into_iter()
         .find(|e| e.id == id)
-        .ok_or_else(|| "UI control expired. Inspect the current window again.".into())
+        .ok_or_else(|| "UI control expired. Inspect the current window again.".to_string())?;
+    if !is_interactive_role_name(&el.role) {
+        let (sw, sh) = size();
+        let (nx, ny) = el.center();
+        let (x, y) = crate::protocol::norm_to_screen(nx, ny, sw, sh);
+        if let Ok(Some(promoted)) = snap_point_to_clickable(hwnd, x, y) {
+            return Ok(promoted);
+        }
+    }
+    Ok(el)
 }
 
 pub fn resolve_target(name: &str) -> Result<UiElement, String> {
     let (_, els) = inspect_foreground_window()?;
     unique_target(name, &els)
+}
+
+fn is_interactive_role_name(role: &str) -> bool {
+    matches!(
+        role,
+        "Button"
+            | "Edit"
+            | "MenuItem"
+            | "TabItem"
+            | "Hyperlink"
+            | "CheckBox"
+            | "ComboBox"
+            | "RadioButton"
+            | "ListItem"
+            | "TreeItem"
+    )
+}
+
+fn contains_norm_point(container: &UiElement, px: f32, py: f32, tol: f32) -> bool {
+    px >= container.x - tol
+        && px <= container.x + container.w + tol
+        && py >= container.y - tol
+        && py <= container.y + container.h + tol
+}
+
+fn word_match(haystack: &str, needle: &str) -> bool {
+    if needle.is_empty() {
+        return false;
+    }
+    let hay = haystack.to_ascii_lowercase();
+    let nd = needle.to_ascii_lowercase();
+    let bytes = hay.as_bytes();
+    let nlen = nd.len();
+    let mut from = 0;
+    while let Some(rel) = hay[from..].find(&nd) {
+        let start = from + rel;
+        let end = start + nlen;
+        let left_ok = start == 0 || !bytes[start - 1].is_ascii_alphanumeric();
+        let right_ok = end == bytes.len() || !bytes[end].is_ascii_alphanumeric();
+        if left_ok && right_ok {
+            return true;
+        }
+        from = start + 1;
+    }
+    false
 }
 
 fn unique_target(name: &str, els: &[UiElement]) -> Result<UiElement, String> {
@@ -258,11 +342,33 @@ fn unique_target(name: &str, els: &[UiElement]) -> Result<UiElement, String> {
         .collect();
     // A static label can name an adjacent edit or button. Only choose the
     // interactive control if there is exactly one unambiguous match.
-    if matches
-        .iter()
-        .any(|el| !matches!(el.role.as_str(), "Text" | "Control" | "Window"))
-    {
-        matches.retain(|el| !matches!(el.role.as_str(), "Text" | "Control" | "Window"));
+    if matches.iter().any(|el| is_interactive_role_name(&el.role)) {
+        matches.retain(|el| is_interactive_role_name(&el.role));
+    }
+    // If only static Text/Control matched (e.g. a Chrome profile name inside a clickable
+    // profile card Button), promote to the smallest enclosing interactive control.
+    if !matches.is_empty() && matches.iter().all(|el| !is_interactive_role_name(&el.role)) {
+        let mut promoted: Vec<&UiElement> = Vec::new();
+        for static_el in &matches {
+            let (cx, cy) = static_el.center();
+            if let Some(container) = els
+                .iter()
+                .filter(|cand| {
+                    is_interactive_role_name(&cand.role)
+                        && cand.w <= 650.0
+                        && cand.h <= 450.0
+                        && contains_norm_point(cand, cx, cy, 8.0)
+                })
+                .min_by(|a, b| (a.w * a.h).total_cmp(&(b.w * b.h)))
+            {
+                if !promoted.iter().any(|p| same(p, container)) {
+                    promoted.push(container);
+                }
+            }
+        }
+        if promoted.len() == 1 {
+            return Ok(promoted[0].clone());
+        }
     }
     // On File Explorer Home, pinned folders appear once in the left navigation
     // pane (TreeItem) and once in Quick Access (ListItem). Prefer the unique sidebar TreeItem.
@@ -281,6 +387,20 @@ fn unique_target(name: &str, els: &[UiElement]) -> Result<UiElement, String> {
             .all(|e| matches!(e.role.as_str(), "Button" | "TabItem"));
         if all_btn_or_tab && buttons.len() == 1 {
             return Ok(buttons[0].clone());
+        }
+    }
+    if matches.is_empty() {
+        // Fallback: unique whole-word match among interactive controls only
+        // (e.g. "Sanil" matches [Button] "Open Sanil profile" while ignoring static Text).
+        let word_hits: Vec<_> = els
+            .iter()
+            .filter(|el| is_interactive_role_name(&el.role) && word_match(&el.name, &name))
+            .collect();
+        if word_hits.len() == 1 {
+            return Ok(word_hits[0].clone());
+        }
+        if word_hits.len() > 1 {
+            return Err("Name is ambiguous. Use an ID from inspect_ui.".into());
         }
     }
     match matches.as_slice() {
@@ -324,6 +444,15 @@ fn worker(rx: Receiver<Request>) {
                     Request::WindowChromeScan(hwnd, tx) => {
                         let _ = tx.send(a.scan_window_chrome(hwnd));
                     }
+                    Request::TaskbarSearch(tray_hwnd, tx) => {
+                        let _ = tx.send(a.find_taskbar_search(tray_hwnd));
+                    }
+                    Request::StartSearchApp(search_hwnd, query, tx) => {
+                        let _ = tx.send(a.find_start_search_app(search_hwnd, &query));
+                    }
+                    Request::PromotePoint(hwnd, x, y, tx) => {
+                        let _ = tx.send(a.promote_point(hwnd, x, y));
+                    }
                     Request::AcquireFocus(win, point, tx) => {
                         let _ = tx.send(a.acquire_focus(&win, point));
                     }
@@ -364,6 +493,10 @@ fn add_common_props(request: &IUIAutomationCacheRequest) -> windows::core::Resul
             UIA_IsValuePatternAvailablePropertyId,
             UIA_IsTextPatternAvailablePropertyId,
             UIA_IsTextEditPatternAvailablePropertyId,
+            UIA_IsInvokePatternAvailablePropertyId,
+            UIA_IsSelectionItemPatternAvailablePropertyId,
+            UIA_IsTogglePatternAvailablePropertyId,
+            UIA_IsExpandCollapsePatternAvailablePropertyId,
             UIA_SelectionItemIsSelectedPropertyId,
         ] {
             request.AddProperty(prop)?;
@@ -711,6 +844,238 @@ impl Automation {
         Ok(layout)
     }
 
+    #[allow(non_upper_case_globals)]
+    unsafe fn find_taskbar_search(&self, tray_hwnd: isize) -> Result<UiElement, String> {
+        let root = self
+            .api
+            .ElementFromHandle(HWND(tray_hwnd as *mut _))
+            .map_err(|e| e.to_string())?;
+        let condition = self.api.ControlViewCondition().map_err(|e| e.to_string())?;
+        let found = root
+            .FindAllBuildCache(TreeScope_Descendants, &condition, &self.request)
+            .map_err(|e| e.to_string())?;
+        let (sw, sh) = size();
+        let mut fallback: Option<UiElement> = None;
+        for i in 0..found.Length().unwrap_or(0).min(400) {
+            let Ok(el) = found.GetElement(i) else {
+                continue;
+            };
+            if !available(&el) {
+                continue;
+            }
+            let Ok(role) = el.CachedControlType() else {
+                continue;
+            };
+            if !matches!(
+                role,
+                UIA_ButtonControlTypeId | UIA_EditControlTypeId | UIA_ComboBoxControlTypeId
+            ) {
+                continue;
+            }
+            let name = el.CachedName().ok().map(|b| b.to_string()).unwrap_or_default();
+            let auto = el
+                .CachedAutomationId()
+                .ok()
+                .map(|b| b.to_string())
+                .unwrap_or_default();
+            let nlow = name.trim().to_ascii_lowercase();
+            let alow = auto.to_ascii_lowercase();
+            if nlow == "search"
+                || nlow.starts_with("type here to search")
+                || nlow.starts_with("search ")
+                || alow.contains("searchbutton")
+                || alow == "search"
+            {
+                let Ok(rect) = el.CachedBoundingRectangle() else {
+                    continue;
+                };
+                let (l, t, r, b) = (rect.left.max(0), rect.top.max(0), rect.right.min(sw), rect.bottom.min(sh));
+                if r <= l + 10 || b <= t + 10 {
+                    continue;
+                }
+                let item = UiElement {
+                    id: 1,
+                    role: role_name(role).into(),
+                    name: if name.trim().is_empty() { "Search".into() } else { name.trim().to_string() },
+                    x: l as f32 * 1000. / sw as f32,
+                    y: t as f32 * 1000. / sh as f32,
+                    w: (r - l) as f32 * 1000. / sw as f32,
+                    h: (b - t) as f32 * 1000. / sh as f32,
+                };
+                if alow.contains("searchbutton") || nlow == "search" || nlow.starts_with("type here to search") {
+                    return Ok(item);
+                }
+                fallback.get_or_insert(item);
+            }
+        }
+        fallback.ok_or_else(|| "Windows taskbar Search button was not found".into())
+    }
+
+    #[allow(non_upper_case_globals)]
+    unsafe fn find_start_search_app(
+        &self,
+        search_hwnd: isize,
+        query: &str,
+    ) -> Result<(Option<UiElement>, Option<UiElement>), String> {
+        let root = self
+            .api
+            .ElementFromHandle(HWND(search_hwnd as *mut _))
+            .map_err(|e| e.to_string())?;
+        let condition = self.api.ControlViewCondition().map_err(|e| e.to_string())?;
+        let found = root
+            .FindAllBuildCache(TreeScope_Descendants, &condition, &self.request)
+            .map_err(|e| e.to_string())?;
+        let (sw, sh) = size();
+        let mut search_edit: Option<UiElement> = None;
+        let mut best: Option<(i32, UiElement)> = None;
+        let mut next_id = 1usize;
+
+        for i in 0..found.Length().unwrap_or(0).min(1200) {
+            let Ok(el) = found.GetElement(i) else {
+                continue;
+            };
+            if !available(&el) {
+                continue;
+            }
+            let Ok(role) = el.CachedControlType() else {
+                continue;
+            };
+            let Ok(rect) = el.CachedBoundingRectangle() else {
+                continue;
+            };
+            let (l, t, r, b) = (rect.left.max(0), rect.top.max(0), rect.right.min(sw), rect.bottom.min(sh));
+            let (rw, rh) = (r.saturating_sub(l), b.saturating_sub(t));
+            if rw < 12 || rh < 12 {
+                continue;
+            }
+            let name = el.CachedName().ok().map(|v| v.to_string()).unwrap_or_default();
+            let auto = el
+                .CachedAutomationId()
+                .ok()
+                .map(|v| v.to_string())
+                .unwrap_or_default();
+            let item = UiElement {
+                id: next_id,
+                role: role_name(role).into(),
+                name: name.trim().chars().take(160).collect(),
+                x: l as f32 * 1000. / sw as f32,
+                y: t as f32 * 1000. / sh as f32,
+                w: rw as f32 * 1000. / sw as f32,
+                h: rh as f32 * 1000. / sh as f32,
+            };
+            if role == UIA_EditControlTypeId && search_edit.is_none() {
+                search_edit = Some(item);
+                next_id += 1;
+                continue;
+            }
+            if !matches!(
+                role,
+                UIA_ListItemControlTypeId | UIA_ButtonControlTypeId | UIA_MenuItemControlTypeId
+            ) {
+                continue;
+            }
+            if let Some(score) = score_start_search_app(&item.name, &auto, query) {
+                next_id += 1;
+                if best.as_ref().is_none_or(|(bs, _)| score > *bs) {
+                    best = Some((score, item));
+                }
+            }
+        }
+        Ok((best.map(|(_, el)| el), search_edit))
+    }
+
+    #[allow(non_upper_case_globals)]
+    unsafe fn has_clickable_pattern(el: &IUIAutomationElement) -> bool {
+        let has = |id| {
+            el.GetCachedPropertyValueEx(id, true)
+                .ok()
+                .and_then(|v| bool::try_from(&v).ok())
+                .unwrap_or(false)
+        };
+        has(UIA_IsInvokePatternAvailablePropertyId)
+            || has(UIA_IsSelectionItemPatternAvailablePropertyId)
+            || has(UIA_IsTogglePatternAvailablePropertyId)
+            || has(UIA_IsExpandCollapsePatternAvailablePropertyId)
+    }
+
+    #[allow(non_upper_case_globals)]
+    unsafe fn promote_point(&self, hwnd: isize, x: i32, y: i32) -> Result<Option<UiElement>, String> {
+        check(hwnd)?;
+        let (sw, sh) = size();
+        if validate_point(hwnd, x, y).is_err() {
+            return Ok(None);
+        }
+        let hit = self
+            .api
+            .ElementFromPointBuildCache(POINT { x, y }, &self.request)
+            .map_err(|e| e.to_string())?;
+        let Ok(hit_role) = hit.CachedControlType() else {
+            return Ok(None);
+        };
+        if is_interactive_role(hit_role) || Self::has_clickable_pattern(&hit) {
+            return Ok(None);
+        }
+        let Ok(walker) = self.api.ControlViewWalker() else {
+            return Ok(None);
+        };
+        let mut cur = hit;
+        for _ in 0..6 {
+            let Ok(parent) = walker.GetParentElementBuildCache(&cur, &self.request) else {
+                break;
+            };
+            let Ok(prole) = parent.CachedControlType() else {
+                break;
+            };
+            if prole == UIA_WindowControlTypeId || prole == UIA_DocumentControlTypeId {
+                break;
+            }
+            if is_interactive_role(prole) || Self::has_clickable_pattern(&parent) {
+                if let Ok(rect) = parent.CachedBoundingRectangle() {
+                    let (l, t, r, b) = (
+                        rect.left.max(0),
+                        rect.top.max(0),
+                        rect.right.min(sw),
+                        rect.bottom.min(sh),
+                    );
+                    let w_norm = r.saturating_sub(l) as f32 * 1000. / sw as f32;
+                    let h_norm = b.saturating_sub(t) as f32 * 1000. / sh as f32;
+                    if available(&parent)
+                        && w_norm >= 8.0
+                        && h_norm >= 8.0
+                        && w_norm <= 650.0
+                        && h_norm <= 450.0
+                    {
+                        let pname = parent
+                            .CachedName()
+                            .ok()
+                            .map(|v| v.to_string())
+                            .unwrap_or_default();
+                        let promoted_role = if is_interactive_role(prole) {
+                            role_name(prole)
+                        } else {
+                            "Button"
+                        };
+                        return Ok(Some(UiElement {
+                            id: 0,
+                            role: promoted_role.into(),
+                            name: if pname.trim().is_empty() {
+                                "(unnamed)".into()
+                            } else {
+                                pname.trim().chars().take(128).collect()
+                            },
+                            x: l as f32 * 1000. / sw as f32,
+                            y: t as f32 * 1000. / sh as f32,
+                            w: w_norm,
+                            h: h_norm,
+                        }));
+                    }
+                }
+            }
+            cur = parent;
+        }
+        Ok(None)
+    }
+
     unsafe fn scan_once(&mut self, hwnd: isize, retry: bool) -> Result<Scan, String> {
         check(hwnd)?;
         let epoch = EPOCH.load(Ordering::Acquire);
@@ -733,17 +1098,50 @@ impl Automation {
             .FindAllBuildCache(TreeScope_Descendants, &condition, &self.request)
             .map_err(|e| e.to_string())?;
         let (sw, sh) = size();
-        let mut els = Vec::new();
-        for i in 0..found.Length().unwrap_or(0).min(800) {
+        let max_nodes = if browser { 2000 } else { 800 };
+        let mut interactive_els: Vec<UiElement> = Vec::new();
+        let mut static_els: Vec<UiElement> = Vec::new();
+        for i in 0..found.Length().unwrap_or(0).min(max_nodes) {
             let Ok(el) = found.GetElement(i) else {
                 continue;
             };
-            let Some(mut item) = control(&el, sw, sh, browser) else {
+            let Some(item) = control(&el, sw, sh, browser) else {
                 continue;
             };
+            if is_interactive_role_name(&item.role) || item.role == "Document" {
+                if interactive_els.len() < 160 {
+                    interactive_els.push(item);
+                }
+            } else if static_els.len() < if browser { 24 } else { 80 } {
+                static_els.push(item);
+            }
+            if !browser && interactive_els.len() + static_els.len() >= 160 {
+                break;
+            }
+        }
+        let mut els = Vec::with_capacity(160);
+        for item in interactive_els {
+            els.push(item);
+        }
+        for s_el in static_els {
+            if els.len() >= 160 {
+                break;
+            }
+            let (scx, scy) = s_el.center();
+            // In browsers, omit redundant static text labels sitting inside an interactive button/card.
+            if browser
+                && els.iter().any(|cand| {
+                    is_interactive_role_name(&cand.role) && contains_norm_point(cand, scx, scy, 4.0)
+                })
+            {
+                continue;
+            }
+            els.push(s_el);
+        }
+        for (idx, item) in els.iter_mut().enumerate() {
             let old = prior
-                .and_then(|s| s.scan.1.get(els.len()))
-                .filter(|old| same(old, &item));
+                .and_then(|s| s.scan.1.get(idx))
+                .filter(|old| same(old, item));
             item.id = if let Some(old) = old {
                 old.id
             } else {
@@ -751,10 +1149,6 @@ impl Automation {
                 self.next_id += 1;
                 id
             };
-            els.push(item);
-            if els.len() >= 160 {
-                break;
-            }
         }
         check(hwnd)?;
         // Foreground polling can invalidate the cache during the first scan
@@ -915,10 +1309,20 @@ impl Automation {
             .map_err(|e| e.to_string())?;
         let mut matched = control(&hit, sw, sh, browser)
             .is_some_and(|item| same(&item, target) || approx_matches(&item, target));
+        if !matched && is_interactive_role_name(&target.role) && Self::has_clickable_pattern(&hit) {
+            if let Ok(r) = hit.CachedBoundingRectangle() {
+                let (left, top, right, bottom) = (r.left.max(0), r.top.max(0), r.right.min(sw), r.bottom.min(sh));
+                let cx = ((left + right) as f32 * 0.5) * 1000. / sw as f32;
+                let cy = ((top + bottom) as f32 * 0.5) * 1000. / sh as f32;
+                if (cx - target.center().0).abs() <= 18.0 && (cy - target.center().1).abs() <= 18.0 {
+                    matched = true;
+                }
+            }
+        }
         if !matched {
             if let Ok(walker) = self.api.ControlViewWalker() {
                 let mut cur = hit;
-                for _ in 0..4 {
+                for _ in 0..6 {
                     let Ok(parent) = walker.GetParentElementBuildCache(&cur, &self.request) else {
                         break;
                     };
@@ -927,6 +1331,17 @@ impl Automation {
                     {
                         matched = true;
                         break;
+                    }
+                    if is_interactive_role_name(&target.role) && Self::has_clickable_pattern(&parent) {
+                        if let Ok(r) = parent.CachedBoundingRectangle() {
+                            let (left, top, right, bottom) = (r.left.max(0), r.top.max(0), r.right.min(sw), r.bottom.min(sh));
+                            let cx = ((left + right) as f32 * 0.5) * 1000. / sw as f32;
+                            let cy = ((top + bottom) as f32 * 0.5) * 1000. / sh as f32;
+                            if (cx - target.center().0).abs() <= 18.0 && (cy - target.center().1).abs() <= 18.0 {
+                                matched = true;
+                                break;
+                            }
+                        }
                     }
                     cur = parent;
                 }
@@ -949,6 +1364,79 @@ unsafe fn read_text_readonly(el: &IUIAutomationElement) -> Option<bool> {
         .or_else(|| pattern.DocumentRange().ok())?;
     let val = range.GetAttributeValue(UIA_IsReadOnlyAttributeId).ok()?;
     bool::try_from(&val).ok()
+}
+
+fn score_start_search_app(name: &str, automation_id: &str, query: &str) -> Option<i32> {
+    let raw_low = name.trim().to_ascii_lowercase();
+    let auto_low = automation_id.trim().to_ascii_lowercase();
+    if raw_low.is_empty() {
+        return None;
+    }
+    // Reject web/Bing/file/settings suggestions so QuickShot only clicks installed apps.
+    for reject in [
+        "search the web",
+        "see web results",
+        "bing",
+        "microsoft edge",
+        "http://",
+        "https://",
+        "www.",
+        "web result",
+        "document,",
+        "folder,",
+        "photo,",
+        "video,",
+        "open file location",
+        "run as administrator",
+        "pin to ",
+        "uninstall",
+    ] {
+        if raw_low.contains(reject) && !query.to_ascii_lowercase().contains("edge") {
+            return None;
+        }
+    }
+    // Windows 11 Start Search formats tiles like "Excel, App, Press right to switch preview".
+    let first_seg = raw_low
+        .split([',', '\n', '\r'])
+        .next()
+        .unwrap_or(&raw_low)
+        .trim();
+    let clean_title = first_seg
+        .strip_suffix(" desktop app")
+        .or_else(|| first_seg.strip_suffix(" app"))
+        .unwrap_or(first_seg)
+        .trim();
+    let q_low = query.trim().to_ascii_lowercase();
+    let q_short = q_low.strip_prefix("microsoft ").unwrap_or(&q_low).trim();
+    let title_short = clean_title
+        .strip_prefix("microsoft ")
+        .unwrap_or(clean_title)
+        .trim();
+
+    let is_app_hint = raw_low.contains(" app")
+        || raw_low.contains(", app")
+        || raw_low.contains("desktop app")
+        || auto_low.contains("app");
+
+    let mut score = if clean_title == q_low || title_short == q_short {
+        100
+    } else if title_short.starts_with(q_short) || clean_title.starts_with(&q_low) {
+        70
+    } else if word_match(clean_title, q_short) {
+        45
+    } else {
+        return None;
+    };
+    if is_app_hint {
+        score += 25;
+    } else if raw_low.contains("settings") || raw_low.contains("control panel") {
+        score -= 40;
+    }
+    if score >= 35 {
+        Some(score)
+    } else {
+        None
+    }
 }
 
 fn same(a: &UiElement, b: &UiElement) -> bool {
@@ -1101,10 +1589,15 @@ pub fn format_ui_tree_for_model_with_window(
     }
     for el in elements {
         let (cx, cy) = el.center();
+        let role_tag = if is_interactive_role_name(&el.role) || el.role == "Document" {
+            el.role.as_str()
+        } else {
+            "Text non-clickable"
+        };
         out.push_str(&format!(
             "#{} [{}] \"{}\" center=({:.0},{:.0}) box=({:.0},{:.0},{:.0}x{:.0})\n",
             el.id,
-            el.role,
+            role_tag,
             clean(&el.name),
             cx,
             cy,
@@ -1274,6 +1767,55 @@ mod tests {
                 .id,
             20
         );
+    }
+
+    #[test]
+    fn chrome_profile_text_promotes_to_button_and_word_matches() {
+        let profile_btn = UiElement {
+            id: 1,
+            name: "Open Sanil profile".into(),
+            role: "Button".into(),
+            x: 300.,
+            y: 300.,
+            w: 140.,
+            h: 180.,
+        };
+        let profile_label = UiElement {
+            id: 2,
+            name: "Sanil".into(),
+            role: "Text".into(),
+            x: 325.,
+            y: 420.,
+            w: 90.,
+            h: 24.,
+        };
+        // Exact match on static Text inside enclosing profile Button promotes to Button #1!
+        assert_eq!(
+            unique_target("Sanil", &[profile_btn.clone(), profile_label])
+                .unwrap()
+                .id,
+            1
+        );
+        // Word fallback on interactive Button only (when no static Text exists) also finds Button #1.
+        assert_eq!(
+            unique_target("Sanil", &[profile_btn]).unwrap().id,
+            1
+        );
+    }
+
+    #[test]
+    fn start_search_scoring_prefers_apps_and_rejects_web() {
+        let app_score = score_start_search_app(
+            "Excel, App, Press right to switch preview",
+            "app_tile",
+            "Excel",
+        )
+        .unwrap();
+        let plain_score = score_start_search_app("Excel", "", "Excel").unwrap();
+        assert!(app_score > plain_score);
+        assert!(score_start_search_app("Excel - Search the web", "", "Excel").is_none());
+        assert!(score_start_search_app("Open file location", "", "Excel").is_none());
+        assert!(score_start_search_app("Excel.xlsx, Document, Recent", "", "Excel").is_none());
     }
 
     #[test]

@@ -513,7 +513,10 @@ pub fn execute_command(
                 return ExecResult::ok_guide(format!("Guide only · {}", cmd.summary()));
             }
             let result = match cmd {
-                ActionCommand::OpenApp { app } => crate::native::open_app(app).map(|(m, w, t)| (m, Some(w), t)),
+                ActionCommand::OpenApp { app } => {
+                    crate::app_search::open_app_animated(app, speed_mode, overlay, guard)
+                        .map(|(m, w, t)| (m, Some(w), t))
+                }
                 ActionCommand::OpenFolder { path } => {
                     crate::explorer_nav::open_folder_animated(path, speed_mode, overlay, guard)
                         .map(|(m, w, t)| (m, Some(w), t))

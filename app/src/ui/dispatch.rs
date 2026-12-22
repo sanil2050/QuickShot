@@ -846,13 +846,33 @@ impl Worker {
             A::ClickTarget { name } => a11y::resolve_target(name).map(Some),
             _ => Ok(None),
         };
-        let el = resolve()?;
+        let mut el = resolve()?;
+        // If Gemini sent raw click(x, y) straight onto static text inside a clickable button,
+        // link, menu item, or Chrome profile card, snap to the enclosing clickable control.
+        if acting && el.is_none() {
+            if let A::Click { x, y, .. } | A::DoubleClick { x, y, .. } = &cmd {
+                if let Some(ref win) = self.target_window {
+                    let (sw, sh) = self.capture.screen_size();
+                    let (px, py) = norm_to_screen(*x, *y, sw, sh);
+                    if let Ok(Some(promoted)) = a11y::snap_point_to_clickable(win.hwnd, px, py) {
+                        el = Some(promoted);
+                    }
+                }
+            }
+        }
         let effective = if let Some(target) = &el {
             let (x, y) = target.center();
-            A::Click {
-                x,
-                y,
-                label: Some(target.name.clone()),
+            match &cmd {
+                A::DoubleClick { .. } => A::DoubleClick {
+                    x,
+                    y,
+                    label: Some(target.name.clone()),
+                },
+                _ => A::Click {
+                    x,
+                    y,
+                    label: Some(target.name.clone()),
+                },
             }
         } else {
             cmd.clone()

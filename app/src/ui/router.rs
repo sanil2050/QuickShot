@@ -22,6 +22,19 @@ fn is_common_app_name(lower: &str) -> bool {
             | "microsoft edge"
             | "browser"
             | "firefox"
+            | "brave"
+            | "excel"
+            | "microsoft excel"
+            | "word"
+            | "microsoft word"
+            | "powerpoint"
+            | "microsoft powerpoint"
+            | "outlook"
+            | "microsoft outlook"
+            | "onenote"
+            | "microsoft onenote"
+            | "teams"
+            | "microsoft teams"
             | "settings"
             | "cmd"
             | "command prompt"
@@ -29,9 +42,27 @@ fn is_common_app_name(lower: &str) -> bool {
             | "terminal"
             | "vscode"
             | "vs code"
+            | "visual studio code"
             | "code"
             | "discord"
             | "spotify"
+            | "blender"
+            | "krita"
+            | "capcut"
+            | "vlc"
+            | "obs"
+            | "obs studio"
+            | "steam"
+            | "notion"
+            | "slack"
+            | "telegram"
+            | "whatsapp"
+            | "photoshop"
+            | "premiere"
+            | "audacity"
+            | "gimp"
+            | "figma"
+            | "notepad++"
     )
 }
 
@@ -222,6 +253,9 @@ fn command_with_context_ext(
             if explicit_folder || is_known_or_drive {
                 return Some(A::OpenFolder { path: path.into() });
             }
+            if is_common_app_name(&path_low) && crate::app_search::validate_app_search_query(path).is_ok() {
+                return Some(A::OpenApp { app: path.into() });
+            }
             if explorer_open && !is_common_app_name(&path_low) && path.chars().count() <= 80 {
                 return Some(A::OpenFolder { path: path.into() });
             }
@@ -364,4 +398,22 @@ fn router_uses_open_explorer_for_folder_navigation() {
     assert!(command_with_context("Open it", true).is_none());
     assert!(command_with_context("Open explorer then type", true).is_none());
     assert!(command_with_context("Open Video", false).is_none());
+    assert_eq!(
+        command_with_context("Open Excel", false),
+        Some(A::OpenApp {
+            app: "Excel".into()
+        })
+    );
+    assert_eq!(
+        command_with_context("Open Excel", true),
+        Some(A::OpenApp {
+            app: "Excel".into()
+        })
+    );
+    assert_eq!(
+        command_with_context("Open Microsoft Excel", true),
+        Some(A::OpenApp {
+            app: "Microsoft Excel".into()
+        })
+    );
 }
