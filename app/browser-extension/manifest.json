@@ -1,0 +1,28 @@
+{
+  "manifest_version": 3,
+  "name": "QuickShot Gemini Live Bridge",
+  "version": "1.1.0",
+  "description": "Connects Gemini Live in your browser to your local QuickShot desktop overlay and OS guardrails.",
+  "permissions": ["clipboardWrite"],
+  "host_permissions": [
+    "http://127.0.0.1:47891/*",
+    "https://gemini.google.com/*",
+    "https://aistudio.google.com/*"
+  ],
+  "icons": { "128": "quickshot.png" },
+  "action": {
+    "default_popup": "popup.html",
+    "default_title": "QuickShot Bridge"
+  },
+  "content_scripts": [
+    {
+      "matches": [
+        "https://gemini.google.com/*",
+        "https://aistudio.google.com/*"
+      ],
+      "js": ["bridge.js", "content.js"],
+      "run_at": "document_idle"
+    }
+  ]
+}
+

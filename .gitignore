@@ -1,0 +1,13 @@
+# Build outputs
+/app/target/
+/app/.cargo/config.toml
+
+# Logs, temp files, local configs & secrets
+*.log
+*.tmp
+*.bak
+.env
+.env.*
+config.json
+.DS_Store
+Thumbs.db
