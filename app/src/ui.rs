@@ -891,7 +891,7 @@ impl QuickShotApp {
                 if ui
                     .checkbox(
                         &mut self.config.physical_mouse_takeover,
-                        "Physical mouse handoff (any non-synthetic mouse input)",
+                        "Physical mouse handoff (optional — off by default; Double-Esc hands over cursor)",
                     )
                     .changed()
                 {

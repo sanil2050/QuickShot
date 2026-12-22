@@ -256,11 +256,11 @@ unsafe extern "system" fn mouse_hook_proc(
         // LLMHF_INJECTED = 0x01; Synthetic mouse tag prefix = 0xB4000000
         let is_injected =
             (info.flags & 0x01) != 0 || is_synthetic_mouse_extra_info(info.dwExtraInfo);
-        if !is_injected {
-            // Always restore the user's real OS cursor immediately on any physical mouse input.
+        if !is_injected && PHYSICAL_MOUSE_ENABLED.load(Ordering::Relaxed) {
+            // Only hand over the cursor on physical mouse input when the user opts in;
+            // otherwise Double-Escape is the sole handoff trigger so AI runs uninterrupted.
             crate::cursor_cloak::notify_physical_mouse_input();
             if w_param.0 as u32 == WM_MOUSEMOVE
-                && PHYSICAL_MOUSE_ENABLED.load(Ordering::Relaxed)
                 && MONITOR_PHYSICAL_MOUSE.load(Ordering::Relaxed)
             {
                 MONITOR_PHYSICAL_MOUSE.store(false, Ordering::SeqCst);

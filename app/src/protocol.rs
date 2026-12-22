@@ -771,6 +771,8 @@ pub struct AppConfig {
     pub show_screen_rim: bool,
     pub hide_hud_from_capture: bool,
     pub auto_scan_ui: bool,
+    #[serde(default)]
+    pub config_version: u32,
 }
 
 impl Default for AppConfig {
@@ -787,12 +789,13 @@ impl Default for AppConfig {
             video_quality: VIDEO_QUALITY_DEFAULT,
             microphone_volume: MIC_VOLUME_DEFAULT,
             confirm_risky_actions: true,
-            physical_mouse_takeover: true,
+            physical_mouse_takeover: false,
             double_esc_kill_switch: true,
             show_ai_cursor: true,
             show_screen_rim: true,
             hide_hud_from_capture: false,
             auto_scan_ui: false,
+            config_version: 2,
         }
     }
 }
@@ -813,6 +816,12 @@ impl AppConfig {
         let mut cfg: Self = serde_json::from_str(&raw).unwrap_or_default();
         if cfg.gemini_model.trim() == "models/gemini-2.5-flash-native-audio-preview-09-2025" {
             cfg.gemini_model = Self::default().gemini_model;
+        }
+        if cfg.config_version < 2 {
+            // Double-Escape is now the default handoff trigger; migrate legacy configs once.
+            cfg.physical_mouse_takeover = false;
+            cfg.config_version = 2;
+            cfg.save();
         }
         cfg
     }
