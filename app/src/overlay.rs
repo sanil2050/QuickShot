@@ -12,9 +12,9 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DispatchMessageW, GetSystemMetrics, PeekMessageW,
-    RegisterClassW, SetWindowDisplayAffinity, ShowWindow, TranslateMessage, UpdateLayeredWindow,
-    MSG, PM_REMOVE, SM_CXSCREEN, SM_CYSCREEN, SW_SHOWNOACTIVATE, ULW_ALPHA, WINDOW_DISPLAY_AFFINITY,
+    CreateWindowExW, DefWindowProcW, DispatchMessageW, GetSystemMetrics, PeekMessageW, RegisterClassW,
+    SetWindowDisplayAffinity, ShowWindow, TranslateMessage, UpdateLayeredWindow, MSG, PM_REMOVE,
+    SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SW_SHOWNOACTIVATE, ULW_ALPHA, WINDOW_DISPLAY_AFFINITY,
     WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
     WS_POPUP,
 };
@@ -34,9 +34,12 @@ pub enum AiCursorStyle {
     Normal,
     Search,
     Busy,
-    Paused,
     Hand,
     IBeam,
+    Copy,
+    Paste,
+    ZoomIn,
+    ZoomOut,
     Working,
     #[allow(dead_code)]
     Loading,
@@ -119,7 +122,12 @@ impl CursorSprite {
     }
 }
 
+mod caption;
+mod kit;
+mod notes;
+mod motion;
 mod studio;
+pub use caption::CaptionKind;
 
 #[derive(Debug, Clone)]
 pub struct OverlayCircle {
@@ -164,6 +172,34 @@ pub struct ClickRipple {
     pub created: Instant,
 }
 
+fn local_point((x, y): (i32, i32)) -> (f32, f32) {
+    let (ox, oy) = crate::protocol::desktop_origin();
+    ((x - ox) as f32, (y - oy) as f32)
+}
+
+// Anchor feedback inside the foreground monitor's work area. All returned
+// positions are local to the virtual-desktop overlay, including negative origins.
+fn feedback_area(w: i32, h: i32) -> (i32, i32, i32, i32) {
+    use windows::Win32::Graphics::Gdi::{
+        GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+    };
+    let mut info = MONITORINFO {
+        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    unsafe {
+        let hwnd=windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow();
+        if GetMonitorInfoW(MonitorFromWindow(hwnd,MONITOR_DEFAULTTONEAREST),&mut info).as_bool(){
+            let (ox,oy)=crate::protocol::desktop_origin();
+            let r=info.rcWork;
+            let (x,y,r,b)=((r.left-ox).max(0),(r.top-oy).max(0),(r.right-ox).min(w),(r.bottom-oy).min(h));
+            if r>x && b>y{return (x,y,r-x,b-y)}
+        }
+    }
+    (0, 0, w, h)
+}
+
+#[derive(Clone)]
 pub struct OverlayState {
     pub screen_w: i32,
     pub screen_h: i32,
@@ -172,18 +208,17 @@ pub struct OverlayState {
     pub hud_hwnd: isize,
     pub ai_session_active: bool,
     pub ai_owns_cursor: bool,
+    pub persistent_cursor_active: bool,
+    pub last_os_pos: (i32, i32),
+    pub last_user_move: Instant,
     pub voice_listening_until: Instant,
     pub voice_mouse_moving_until: Instant,
-    pub voice_cloaked_cursor: bool,
     studio: studio::Studio,
     pub cursor_style: AiCursorStyle,
     pub cursor_from: (f32, f32),
     pub cursor_to: (f32, f32),
     pub cursor_current: (f32, f32),
-    pub halo_pos: (f32, f32),
-    pub dot_pos: (f32, f32),
-    pub cursor_vel_x: f32,
-    pub click_squish_until: Instant,
+    motion: motion::Motion,
     pub last_dust_spawn: Instant,
     pub particle_seed: u32,
     pub cursor_flight_start: Instant,
@@ -198,12 +233,64 @@ pub struct OverlayState {
     pub anim_epoch: Instant,
     pub circles: Vec<OverlayCircle>,
     pub boxes: Vec<OverlayBox>,
+    notes: Vec<notes::Note>,
     pub arrows: Vec<OverlayArrow>,
     pub ripples: Vec<ClickRipple>,
     pub particles: Vec<GlassParticle>,
+    caption: Option<caption::CaptionState>,
+    caption_rev: u64,
+    pending_caption: Option<CaptionKind>,
+    desktop_origin: (i32, i32),
 }
 
 impl OverlayState {
+    fn resize_surface(&mut self, (x, y, w, h): (i32, i32, i32, i32)) {
+        let (dx, dy) = (
+            (self.desktop_origin.0 - x) as f32,
+            (self.desktop_origin.1 - y) as f32,
+        );
+        self.notes.clear(); // Old targets are invalid on a changed desktop.
+        self.desktop_origin = (x, y);
+        self.screen_w = w;
+        self.screen_h = h;
+        for c in &mut self.circles {
+            c.x += dx;
+            c.y += dy;
+        }
+        for b in &mut self.boxes {
+            b.x += dx;
+            b.y += dy;
+        }
+        for a in &mut self.arrows {
+            a.x1 += dx;
+            a.x2 += dx;
+            a.y1 += dy;
+            a.y2 += dy;
+        }
+        for r in &mut self.ripples {
+            r.x += dx;
+            r.y += dy;
+        }
+        self.particles.clear();
+        self.cursor_current.0 += dx;
+        self.cursor_current.1 += dy;
+        self.cursor_from = self.cursor_current;
+        self.cursor_to = self.cursor_current;
+        self.reset_motion();
+        self.cursor_flight_dur = Duration::ZERO;
+    }
+    fn invalidate_caption(&mut self, kind: CaptionKind) {
+        if self.pending_caption == Some(kind) {
+            self.caption_rev = self.caption_rev.wrapping_add(1);
+            self.pending_caption = None;
+        }
+        if self.caption.as_ref().is_some_and(|c| c.kind == kind) {
+            if self.pending_caption.is_none() {
+                self.caption_rev = self.caption_rev.wrapping_add(1);
+            }
+            self.caption = None;
+        }
+    }
     fn new(w: i32, h: i32) -> Self {
         let now = Instant::now();
         let past = now - Duration::from_secs(60);
@@ -216,18 +303,17 @@ impl OverlayState {
             hud_hwnd: 0,
             ai_session_active: false,
             ai_owns_cursor: false,
+            persistent_cursor_active: false,
+            last_os_pos: (w / 2, h / 2),
+            last_user_move: past,
             voice_listening_until: past,
             voice_mouse_moving_until: past,
-            voice_cloaked_cursor: false,
             studio: studio::Studio::default(),
             cursor_style: AiCursorStyle::Normal,
             cursor_from: center,
             cursor_to: center,
             cursor_current: center,
-            halo_pos: center,
-            dot_pos: center,
-            cursor_vel_x: 0.0,
-            click_squish_until: past,
+            motion: motion::Motion::new(center, now),
             last_dust_spawn: past,
             particle_seed: 0x9E37_79B9,
             cursor_flight_start: now,
@@ -242,10 +328,30 @@ impl OverlayState {
             anim_epoch: now,
             circles: Vec::new(),
             boxes: Vec::new(),
+            notes: Vec::new(),
             arrows: Vec::new(),
             ripples: Vec::new(),
             particles: Vec::new(),
+            caption: None,
+            caption_rev: 0,
+            pending_caption: None,
+            desktop_origin: crate::protocol::desktop_origin(),
         }
+    }
+
+    fn cursor_motion_enabled(&self) -> bool {
+        self.cursor_enabled && self.cursor_visible && self.ai_owns_cursor
+            && self.rim_mode == RimMode::AiActiveBlue
+    }
+
+    fn reset_motion(&mut self) {
+        self.motion = motion::Motion::new(self.cursor_current, Instant::now());
+    }
+
+    fn clear_cursor_effects(&mut self) {
+        self.reset_motion();
+        self.ripples.clear();
+        self.particles.clear();
     }
 
     pub fn is_cursor_in_flight(&self, now: Instant) -> bool {
@@ -286,14 +392,22 @@ impl OverlayState {
     pub fn has_visible_content(&self) -> bool {
         let now = Instant::now();
         let has_glow = self.side_glow_alpha > 0.005;
-        let has_voice = self.cursor_enabled && now < self.voice_listening_until;
-        let has_cursor = self.cursor_enabled && (self.cursor_visible || self.studio.preview(now).is_some());
+        let has_voice = self.cursor_enabled
+            && now < self.voice_listening_until
+            && !crate::safety::is_takeover_triggered()
+            && !self.ai_session_active
+            && (self.hud_hwnd == 0 || crate::a11y::foreground_hwnd() != self.hud_hwnd);
+        let has_cursor =
+            self.cursor_enabled && (self.cursor_visible || self.studio.preview(now).is_some());
+        let has_caption = self.caption.as_ref().is_some_and(|c| !c.is_expired(now));
         has_glow
             || has_voice
             || has_cursor
+            || has_caption
             || !self.circles.is_empty()
             || !self.boxes.is_empty()
             || !self.arrows.is_empty()
+            || !self.notes.is_empty()
             || !self.ripples.is_empty()
             || !self.particles.is_empty()
     }
@@ -310,8 +424,8 @@ impl OverlayHandle {
     pub fn start() -> Self {
         let (sw, sh) = unsafe {
             (
-                GetSystemMetrics(SM_CXSCREEN).max(1),
-                GetSystemMetrics(SM_CYSCREEN).max(1),
+                GetSystemMetrics(SM_CXVIRTUALSCREEN).max(1),
+                GetSystemMetrics(SM_CYVIRTUALSCREEN).max(1),
             )
         };
         let state = Arc::new(Mutex::new(OverlayState::new(sw, sh)));
@@ -323,8 +437,24 @@ impl OverlayHandle {
         let stop_clone = Arc::clone(&stop_flag);
 
         thread::Builder::new()
-            .name("skydive-overlay".into())
-            .spawn(move || overlay_thread(sw, sh, st_clone, ex_clone, stop_clone))
+            .name("quickshot-overlay".into())
+            .spawn(move || {
+                while !stop_clone.load(Ordering::Acquire) {
+                    let geo=crate::protocol::desktop_geometry();
+                    if let Ok(mut s)=st_clone.lock(){ s.resize_surface(geo); }
+                    overlay_thread(geo.2,geo.3, st_clone.clone(), ex_clone.clone(), stop_clone.clone());
+                    ex_clone.store(false,Ordering::Release);
+                    if stop_clone.load(Ordering::Acquire){break}
+                    if let Ok(mut s)=st_clone.lock(){
+                        if s.ai_session_active {crate::safety::trigger_takeover("Display changed during input");}
+                        s.ai_owns_cursor=false;
+                        s.ai_session_active=false;
+                        s.persistent_cursor_active=false;
+                        s.cursor_visible=false;
+                    }
+                    thread::sleep(Duration::from_millis(500));
+                }
+            })
             .ok();
 
         Self {
@@ -348,12 +478,17 @@ impl OverlayHandle {
             s.cursor_enabled = show_cursor;
             s.rim_enabled = show_rim;
             if !show_cursor {
+                s.clear_cursor_effects();
                 s.studio.cancel();
                 s.cursor_visible = false;
                 s.ai_owns_cursor = false;
+                s.persistent_cursor_active = false;
                 s.voice_listening_until = Instant::now();
-                s.voice_cloaked_cursor = false;
                 need_restore = true;
+            } else if s.persistent_cursor_active && !crate::safety::is_takeover_triggered() {
+                s.cursor_visible = true;
+                s.ai_owns_cursor = true;
+                crate::cursor_cloak::cloak_os_cursor();
             }
             if !show_rim {
                 s.side_glow_alpha = 0.0;
@@ -365,8 +500,61 @@ impl OverlayHandle {
         }
     }
 
+    /// Keeps the frosted-glass AI cursor active as the shared pointer for both the user
+    /// and the AI until Double-Escape, Stop/Pause, Guide Only, or exit disables it.
+    pub fn set_persistent_cursor(&self, active: bool) {
+        let mut release_now = false;
+        if let Ok(mut s) = self.state.lock() {
+            if active && s.cursor_enabled && !crate::safety::is_takeover_triggered() {
+                s.persistent_cursor_active = true;
+                crate::cursor_cloak::take_physical_mouse_touched();
+                if crate::safety::is_takeover_triggered() {
+                    s.persistent_cursor_active = false;
+                    release_now = true;
+                } else {
+                    if !s.cursor_visible {
+                        let (ox, oy) = crate::executor::current_os_cursor_pos(s.screen_w, s.screen_h);
+                        let p = local_point((ox, oy));
+                        s.cursor_from = p;
+                        s.cursor_to = p;
+                        s.cursor_current = p;
+                        s.reset_motion();
+                        s.last_os_pos = (ox, oy);
+                    }
+                    s.cursor_visible = true;
+                    s.ai_owns_cursor = true;
+                    s.cursor_last_active = Instant::now();
+                    crate::cursor_cloak::cloak_os_cursor();
+                }
+            } else {
+                release_now = s.persistent_cursor_active || s.ai_owns_cursor;
+                s.persistent_cursor_active = false;
+            }
+        } else if !active {
+            release_now = true;
+        }
+        if release_now {
+            if let Ok(mut s) = self.state.lock() {
+                s.ai_session_active = false;
+                s.ai_owns_cursor = false;
+                s.cursor_visible = false;
+                s.cursor_flight_dur = Duration::ZERO;
+                s.reset_motion();
+                if !crate::safety::is_takeover_triggered() && s.rim_mode != RimMode::Hidden {
+                    s.studio.finish_animation();
+                } else {
+                    s.studio.cancel();
+                }
+            }
+            crate::cursor_cloak::restore_os_cursor_sync();
+        }
+    }
+
     pub fn set_rim_mode(&self, mode: RimMode) {
         if let Ok(mut s) = self.state.lock() {
+            if mode != RimMode::AiActiveBlue && s.rim_mode != mode {
+                s.clear_cursor_effects();
+            }
             s.rim_mode = mode;
             if mode == RimMode::Hidden {
                 s.side_glow_hold_until = Instant::now();
@@ -400,76 +588,83 @@ impl OverlayHandle {
     /// Starts an active AI cursor control session: illuminates the bluish side glow and
     /// cloaks the real Windows OS cursor if custom AI cursor rendering is enabled.
     pub fn begin_ai_cursor_session(&self, initial_px: (i32, i32)) {
-        let should_cloak = if let Ok(mut s) = self.state.lock() {
+        if let Ok(mut s) = self.state.lock() {
+            if crate::safety::is_takeover_triggered() { return; }
+            // Drop stale events from Send/Approve, never the hardware stop latch.
+            crate::cursor_cloak::take_physical_mouse_touched();
+            if crate::safety::is_takeover_triggered() { return; }
             s.studio.cancel();
             s.ai_session_active = true;
             s.cursor_last_active = Instant::now();
             if s.cursor_enabled {
-                let p = (initial_px.0 as f32, initial_px.1 as f32);
+                let p = local_point(initial_px);
                 if !s.cursor_visible {
                     s.cursor_from = p;
                     s.cursor_to = p;
                     s.cursor_current = p;
-                    s.halo_pos = p;
-                    s.dot_pos = p;
-                    s.cursor_vel_x = 0.0;
+                    s.reset_motion();
                 }
                 s.cursor_visible = true;
                 s.ai_owns_cursor = true;
                 s.cursor_style = AiCursorStyle::Working;
-                true
-            } else {
-                false
+                // Serialize ownership and cloaking so Stop cannot race a late hide.
+                crate::cursor_cloak::cloak_os_cursor();
             }
-        } else {
-            false
-        };
-        if should_cloak {
-            crate::cursor_cloak::clear_physical_mouse_touched();
-            crate::cursor_cloak::cloak_os_cursor();
         }
     }
 
     /// Ensures the real OS cursor is cloaked when a standalone glide moves the cursor.
-    pub fn claim_ai_cursor_for_move(&self, initial_px: (i32, i32)) {
-        let should_cloak = if let Ok(mut s) = self.state.lock() {
+    pub fn claim_ai_cursor_for_move(&self, initial_px: (i32, i32), style: AiCursorStyle) {
+        if let Ok(mut s) = self.state.lock() {
+            if crate::safety::is_takeover_triggered() { return; }
             s.cursor_last_active = Instant::now();
             if s.cursor_enabled {
                 if !s.ai_owns_cursor {
-                    let p = (initial_px.0 as f32, initial_px.1 as f32);
+                    crate::cursor_cloak::take_physical_mouse_touched();
+                    if crate::safety::is_takeover_triggered() {
+                        return;
+                    }
+                    let p = local_point(initial_px);
                     s.cursor_from = p;
                     s.cursor_to = p;
                     s.cursor_current = p;
-                    s.halo_pos = p;
-                    s.dot_pos = p;
-                    s.cursor_vel_x = 0.0;
+                    s.reset_motion();
                 }
                 s.ai_owns_cursor = true;
                 s.cursor_visible = true;
-                s.cursor_style = AiCursorStyle::Normal;
-                true
-            } else {
-                false
+                s.cursor_style = style;
+                // Serialize ownership and cloaking so Stop cannot race a late hide.
+                crate::cursor_cloak::cloak_os_cursor();
             }
-        } else {
-            false
-        };
-        if should_cloak {
-            crate::cursor_cloak::clear_physical_mouse_touched();
-            crate::cursor_cloak::cloak_os_cursor();
         }
     }
 
-    /// Ends an active AI job while keeping the frosted glass cursor parked until
-    /// the user touches their physical mouse (or the idle watchdog expires).
+    /// Return the pointer when non-persistent; in persistent shared-cursor mode,
+    /// keep the frosted-glass AI cursor active and preserve the 840 ms result animation.
     pub fn end_ai_cursor_session(&self) {
         if let Ok(mut s) = self.state.lock() {
-            let now = Instant::now();
-            s.ai_session_active = false;
-            s.cursor_style = AiCursorStyle::Normal;
-            s.side_glow_hold_until = now + Duration::from_millis(650);
-            s.cursor_last_active = now;
+            if s.persistent_cursor_active
+                && s.cursor_enabled
+                && !crate::safety::is_takeover_triggered()
+            {
+                s.ai_session_active = false;
+                s.cursor_flight_dur = Duration::ZERO;
+                s.cursor_style = AiCursorStyle::Normal;
+                s.studio.clear_preview();
+                let (ox, oy) = crate::executor::current_os_cursor_pos(s.screen_w, s.screen_h);
+                let p = local_point((ox, oy));
+                s.cursor_current = p;
+                s.cursor_to = p;
+                s.last_os_pos = (ox, oy);
+                s.cursor_visible = true;
+                s.ai_owns_cursor = true;
+                s.cursor_last_active = Instant::now();
+                s.side_glow_hold_until = Instant::now() + Duration::from_millis(260);
+                crate::cursor_cloak::cloak_os_cursor();
+                return;
+            }
         }
+        self.release_ai_cursor();
     }
 
     /// Immediately drops AI cursor ownership, clears the frosted cursor & glow,
@@ -478,8 +673,11 @@ impl OverlayHandle {
         if let Ok(mut s) = self.state.lock() {
             s.ai_session_active = false;
             s.ai_owns_cursor = false;
+            s.persistent_cursor_active = false;
             s.voice_listening_until = Instant::now();
-            s.voice_cloaked_cursor = false;
+            s.cursor_flight_dur = Duration::ZERO;
+            s.cursor_style = AiCursorStyle::Normal;
+            s.clear_cursor_effects();
             s.studio.cancel();
             s.cursor_visible = false;
             s.side_glow_hold_until = Instant::now();
@@ -490,10 +688,14 @@ impl OverlayHandle {
 
     pub fn current_cursor_pos(&self) -> (f32, f32) {
         if let Ok(s) = self.state.lock() {
+            let (x, y) = crate::protocol::desktop_origin();
             if s.cursor_visible {
-                return s.cursor_current;
+                return (s.cursor_current.0 + x as f32, s.cursor_current.1 + y as f32);
             }
-            return (s.screen_w as f32 * 0.5, s.screen_h as f32 * 0.5);
+            return (
+                x as f32 + s.screen_w as f32 * 0.5,
+                y as f32 + s.screen_h as f32 * 0.5,
+            );
         }
         (0.0, 0.0)
     }
@@ -507,8 +709,8 @@ impl OverlayHandle {
     ) {
         if let Ok(mut s) = self.state.lock() {
             s.studio.cancel();
-            let from = (from_px.0 as f32, from_px.1 as f32);
-            let target = (target_px.0 as f32, target_px.1 as f32);
+            let from = local_point(from_px);
+            let target = local_point(target_px);
             s.cursor_from = from;
             s.cursor_to = target;
             if duration.is_zero() {
@@ -516,8 +718,7 @@ impl OverlayHandle {
                 s.cursor_flight_dur = Duration::ZERO;
             } else {
                 if !s.cursor_visible {
-                    s.halo_pos = from;
-                    s.dot_pos = from;
+                    s.motion = motion::Motion::new(from, Instant::now());
                 }
                 s.cursor_current = from;
                 s.cursor_flight_start = Instant::now();
@@ -544,9 +745,10 @@ impl OverlayHandle {
 
     pub fn add_ripple(&self, px: (i32, i32), color: (u8, u8, u8)) {
         if let Ok(mut s) = self.state.lock() {
+            if !s.cursor_motion_enabled() || crate::safety::is_takeover_triggered() { return; }
             s.ripples.push(ClickRipple {
-                x: px.0 as f32,
-                y: px.1 as f32,
+                x: local_point(px).0,
+                y: local_point(px).1,
                 color,
                 created: Instant::now(),
             });
@@ -559,9 +761,9 @@ impl OverlayHandle {
     pub fn trigger_click_fx(&self, px: (i32, i32)) {
         if let Ok(mut s) = self.state.lock() {
             let now = Instant::now();
-            let fx = px.0 as f32;
-            let fy = px.1 as f32;
-            s.click_squish_until = now + Duration::from_millis(165);
+            if !s.cursor_motion_enabled() || crate::safety::is_takeover_triggered() { return; }
+            let (fx, fy) = local_point(px);
+            s.motion.click(now);
             s.cursor_last_active = now;
             s.ripples.push(ClickRipple {
                 x: fx,
@@ -600,8 +802,8 @@ impl OverlayHandle {
         let color = parse_color_hex(color_hex).unwrap_or((34, 211, 238));
         if let Ok(mut s) = self.state.lock() {
             s.circles.push(OverlayCircle {
-                x: px.0 as f32,
-                y: px.1 as f32,
+                x: local_point(px).0,
+                y: local_point(px).1,
                 radius: radius.clamp(16.0, 220.0),
                 label,
                 color,
@@ -642,6 +844,42 @@ impl OverlayHandle {
         }
     }
 
+    /// Highlights the exact candidate screen pixel with a red crosshair/target indicator
+    /// before visual-click approval so the user can verify the point.
+    pub fn show_visual_target(&self, px: (i32, i32), label: &str) {
+        let (lx, ly) = local_point(px);
+        let red = (239u8, 68u8, 68u8);
+        let ttl = Duration::from_secs(60);
+        if let Ok(mut s) = self.state.lock() {
+            s.circles.clear();
+            s.boxes.clear();
+            let caption = if label.trim().is_empty() {
+                "Visual click target".to_string()
+            } else {
+                format!("Target: {}", label.trim())
+            };
+            s.circles.push(OverlayCircle {
+                x: lx,
+                y: ly,
+                radius: 18.0,
+                label: Some(caption),
+                color: red,
+                created: Instant::now(),
+                ttl,
+            });
+            s.boxes.push(OverlayBox {
+                x: lx - 20.0,
+                y: ly - 20.0,
+                w: 40.0,
+                h: 40.0,
+                label: None,
+                color: red,
+                created: Instant::now(),
+                ttl,
+            });
+        }
+    }
+
     pub fn add_box(
         &self,
         x: f32,
@@ -651,16 +889,26 @@ impl OverlayHandle {
         label: Option<String>,
         color_hex: Option<&str>,
     ) {
-        self.add_target_box(x, y, w, h, label, color_hex, Duration::from_secs(7));
+        let (ox, oy) = crate::protocol::desktop_origin();
+        self.add_target_box(
+            x - ox as f32,
+            y - oy as f32,
+            w,
+            h,
+            label,
+            color_hex,
+            Duration::from_secs(7),
+        );
     }
 
     pub fn add_arrow(&self, x1: f32, y1: f32, x2: f32, y2: f32, label: Option<String>) {
         if let Ok(mut s) = self.state.lock() {
+            let (ox, oy) = crate::protocol::desktop_origin();
             s.arrows.push(OverlayArrow {
-                x1,
-                y1,
-                x2,
-                y2,
+                x1: x1 - ox as f32,
+                y1: y1 - oy as f32,
+                x2: x2 - ox as f32,
+                y2: y2 - oy as f32,
                 label,
                 color: (56, 189, 248),
                 created: Instant::now(),
@@ -677,8 +925,12 @@ impl OverlayHandle {
             s.circles.clear();
             s.boxes.clear();
             s.arrows.clear();
-            s.ripples.clear();
-            s.particles.clear();
+            s.notes.clear();
+            s.clear_cursor_effects();
+            s.invalidate_caption(CaptionKind::Agent);
+            s.persistent_cursor_active = false;
+            s.cursor_flight_dur = Duration::ZERO;
+            s.voice_listening_until = Instant::now();
             s.studio.cancel();
             s.cursor_visible = false;
             s.ai_owns_cursor = false;
@@ -714,7 +966,7 @@ fn parse_color_hex(s: Option<&str>) -> Option<(u8, u8, u8)> {
         "purple" | "violet" => return Some((167, 139, 250)),
         _ => {}
     }
-    if raw.len() == 6 {
+    if raw.len() == 6 && raw.is_ascii() {
         let r = u8::from_str_radix(&raw[0..2], 16).ok()?;
         let g = u8::from_str_radix(&raw[2..4], 16).ok()?;
         let b = u8::from_str_radix(&raw[4..6], 16).ok()?;
@@ -741,7 +993,7 @@ fn overlay_thread(
 ) {
     unsafe {
         let hinstance = GetModuleHandleW(None).unwrap_or_default();
-        let class_name = w!("SkydiveOverlayWindow");
+        let class_name = w!("QuickShotOverlayWindow");
         let wc = WNDCLASSW {
             lpfnWndProc: Some(overlay_wnd_proc),
             hInstance: hinstance.into(),
@@ -756,13 +1008,14 @@ fn overlay_thread(
             | WS_EX_TOOLWINDOW
             | WS_EX_NOACTIVATE;
 
+        let (ox, oy) = crate::protocol::desktop_origin();
         let Ok(hwnd) = CreateWindowExW(
             ex_style,
             class_name,
             w!("QuickShot Overlay"),
             WS_POPUP,
-            0,
-            0,
+            ox,
+            oy,
             w,
             h,
             None,
@@ -773,6 +1026,16 @@ fn overlay_thread(
             return;
         };
 
+        struct Surface(HWND);
+        impl Drop for Surface {
+            fn drop(&mut self) {
+                crate::cursor_cloak::overlay_ready(false);
+                unsafe {
+                    let _ = windows::Win32::UI::WindowsAndMessaging::DestroyWindow(self.0);
+                }
+            }
+        }
+        let _surface = Surface(hwnd);
         // Always exclude the transparent overlay itself from screen capture!
         let ok = SetWindowDisplayAffinity(hwnd, WINDOW_DISPLAY_AFFINITY(WDA_EXCLUDEFROMCAPTURE_FLAG))
             .is_ok();
@@ -819,13 +1082,16 @@ fn overlay_thread(
             SourceConstantAlpha: 255,
             AlphaFormat: AC_SRC_ALPHA as u8,
         };
-        let pt_dst = POINT { x: 0, y: 0 };
+        let pt_dst = POINT { x: ox, y: oy };
         let pt_src = POINT { x: 0, y: 0 };
         let size = SIZE { cx: w, cy: h };
 
         let mut msg = MSG::default();
         let mut last_tick = Instant::now();
-        while !stop_flag.load(Ordering::Relaxed) {
+        let mut caption_check = Instant::now();
+        let mut last_static_key: Option<(i32, i32, &'static str, u64, usize)> = None;
+        while !stop_flag.load(Ordering::Relaxed) && crate::protocol::desktop_geometry() == (ox, oy, w, h)
+        {
             while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
                 let _ = TranslateMessage(&msg);
                 DispatchMessageW(&msg);
@@ -834,27 +1100,38 @@ fn overlay_thread(
             let now = Instant::now();
             let dt = now.duration_since(last_tick).as_secs_f32().clamp(0.001, 0.05);
             last_tick = now;
-            let touched = crate::cursor_cloak::take_physical_mouse_touched()
-                || crate::safety::is_takeover_triggered();
-            let mut need_restore_cursor = false;
-            let mut need_cloak_voice = false;
-
-            let has_content = if let Ok(mut s) = state.lock() {
+            let (has_content, did_render) = if let Ok(mut s) = state.lock() {
+                // Consume handoff events under the same lock as a new cursor claim.
+                let touched = crate::cursor_cloak::take_physical_mouse_touched()
+                    || crate::safety::is_takeover_triggered();
+                let mut need_restore_cursor = false;
                 // Prune expired items
                 s.circles.retain(|c| now.duration_since(c.created) < c.ttl);
                 s.boxes.retain(|b| now.duration_since(b.created) < b.ttl);
+                let before = s.notes.len();
+                s.notes.retain(|n| n.alive(now));
+                if before != s.notes.len() {last_static_key = None;}
                 s.arrows.retain(|a| now.duration_since(a.created) < a.ttl);
                 s.ripples
-                    .retain(|r| now.duration_since(r.created) < Duration::from_millis(580));
+                    .retain(|r| now.duration_since(r.created) < motion::RIPPLE_LIFE);
                 s.particles
                     .retain(|p| now.duration_since(p.created) < p.ttl);
+                if s.caption.as_ref().is_some_and(|c| c.is_expired(now)) {
+                    s.caption = None;
+                }
 
                 if touched {
-                    if s.ai_owns_cursor || s.ai_session_active || s.cursor_visible {
+                    if s.ai_owns_cursor
+                        || s.ai_session_active
+                        || s.persistent_cursor_active
+                        || s.cursor_visible
+                    {
                         need_restore_cursor = true;
                     }
                     s.ai_owns_cursor = false;
                     s.ai_session_active = false;
+                    s.persistent_cursor_active = false;
+                    s.clear_cursor_effects();
                     s.studio.cancel();
                     s.cursor_visible = false;
                     s.side_glow_hold_until = now;
@@ -862,41 +1139,16 @@ fn overlay_thread(
                     if now < s.voice_listening_until {
                         s.voice_mouse_moving_until = now + Duration::from_millis(380);
                     }
-                    if s.voice_cloaked_cursor {
-                        s.voice_cloaked_cursor = false;
-                        need_restore_cursor = true;
-                    }
+                } else if s.persistent_cursor_active && s.cursor_enabled {
+                    s.cursor_visible = true;
+                    s.ai_owns_cursor = true;
+                    crate::cursor_cloak::cloak_os_cursor();
                 }
 
-                let outside_quickshot =
-                    s.hud_hwnd == 0 || crate::a11y::foreground_hwnd() != s.hud_hwnd;
-                let voice_listening = s.cursor_enabled
-                    && outside_quickshot
-                    && now < s.voice_listening_until
-                    && !s.ai_session_active
-                    && !s.is_cursor_in_flight(now);
-                if voice_listening {
-                    if now >= s.voice_mouse_moving_until
-                        && !crate::safety::is_takeover_triggered()
-                        && !s.voice_cloaked_cursor
-                    {
-                        s.voice_cloaked_cursor = true;
-                        need_cloak_voice = true;
-                    }
-                } else if s.voice_cloaked_cursor {
-                    s.voice_cloaked_cursor = false;
-                    if !s.ai_owns_cursor {
-                        need_restore_cursor = true;
-                    }
-                }
-
+                // Listening is visual feedback only. It never owns the Windows pointer.
                 // Advance AI cursor flight + frosted glass studio physics
                 if s.cursor_visible {
-                    let prev_x = s.cursor_current.0;
-                    let prev_y = s.cursor_current.1;
-                    if s.cursor_flight_dur.is_zero() {
-                        s.cursor_current = s.cursor_to;
-                    } else {
+                    if s.is_cursor_in_flight(now) {
                         let t = (now.duration_since(s.cursor_flight_start).as_secs_f64()
                             / s.cursor_flight_dur.as_secs_f64().max(0.0001))
                         .clamp(0.0, 1.0);
@@ -908,22 +1160,27 @@ fn overlay_thread(
                             s.cursor_from.0 + (s.cursor_to.0 - s.cursor_from.0) * eased,
                             s.cursor_from.1 + (s.cursor_to.1 - s.cursor_from.1) * eased,
                         );
+                    } else if s.persistent_cursor_active {
+                        let (ox, oy) = crate::executor::current_os_cursor_pos(w, h);
+                        s.cursor_current = local_point((ox, oy));
+                        s.cursor_to = s.cursor_current;
+                        if (ox, oy) != s.last_os_pos {
+                            s.last_os_pos = (ox, oy);
+                            s.last_user_move = now;
+                        }
+                    } else {
+                        s.cursor_current = s.cursor_to;
                     }
 
-                    let vx = s.cursor_current.0 - prev_x;
-                    let vy = s.cursor_current.1 - prev_y;
-                    s.cursor_vel_x = s.cursor_vel_x * 0.65 + vx * 0.35;
-                    s.halo_pos = (
-                        s.halo_pos.0 + (s.cursor_current.0 - s.halo_pos.0) * 0.24,
-                        s.halo_pos.1 + (s.cursor_current.1 - s.halo_pos.1) * 0.24,
-                    );
-                    s.dot_pos = (
-                        s.dot_pos.0 + (s.cursor_current.0 - s.dot_pos.0) * 0.14,
-                        s.dot_pos.1 + (s.cursor_current.1 - s.dot_pos.1) * 0.14,
-                    );
+                    let target = s.cursor_current;
+                    let speed = if s.cursor_motion_enabled() {
+                        s.motion.advance(target, now)
+                    } else {
+                        0.0
+                    };
 
-                    // Stardust glide trail particles when moving quickly
-                    let speed = vx.hypot(vy);
+                    // Use movement per 60 Hz tick so particles have the same
+                    // speed threshold even when Windows skips a frame.
                     if speed > 3.5 && now.duration_since(s.last_dust_spawn) > Duration::from_millis(32) {
                         s.last_dust_spawn = now;
                         let dx = s.next_rand_signed() * 14.0;
@@ -947,6 +1204,7 @@ fn overlay_thread(
 
                     if !s.cursor_enabled
                         || (!s.ai_session_active
+                            && !s.persistent_cursor_active
                             && now.duration_since(s.cursor_last_active) > Duration::from_secs(12))
                     {
                         s.ai_owns_cursor = false;
@@ -972,27 +1230,91 @@ fn overlay_thread(
                     }
                 }
 
-                let active = s.has_visible_content();
-                if active {
-                    pixels.fill(0);
-                    render_overlay(pixels, w as usize, h as usize, &s, now);
-                } else if last_had_content {
-                    pixels.fill(0);
+                let snapshot = s.clone();
+                drop(s);
+                if need_restore_cursor {
+                    crate::cursor_cloak::restore_os_cursor_sync();
                 }
-                active
+                let mut s = snapshot;
+                if now >= caption_check {
+                    if let Some(caption) = s.caption.as_mut() {
+                        caption_check = now + Duration::from_millis(180);
+                        if caption.refresh_layout(w,h) {
+                            last_static_key = None;
+                            if let Ok(mut shared) = state.lock() {
+                                if let Some(live) = shared.caption.as_mut().filter(|v|v.revision==caption.revision) {
+                                    live.copy_layout(caption);
+                                }
+                            }
+                        }
+                    }
+                }
+                let active = s.has_visible_content();
+                let rendered = if active {
+                    let motion_settled = !s.cursor_motion_enabled() || !s.motion.moving();
+                    let caption_static = s
+                        .caption
+                        .as_ref()
+                        .is_none_or(|c| c.is_static_phase(now));
+                    let cursor_static = !s.cursor_visible
+                        || (s.cursor_enabled
+                            && motion_settled
+                            && !s.is_cursor_in_flight(now)
+                            && studio::is_static(&s, now));
+                    let is_static_frame = caption_static
+                        && cursor_static
+                        && (s.cursor_visible || s.caption.is_some() || !s.notes.is_empty())
+                        && s.notes.iter().all(|n| n.settled(now))
+                        && s.side_glow_alpha <= 0.005
+                        && now >= s.voice_listening_until
+                        && s.studio.preview(now).is_none()
+                        && s.circles.is_empty()
+                        && s.boxes.is_empty()
+                        && s.arrows.is_empty()
+                        && s.ripples.is_empty()
+                        && s.particles.is_empty();
+                    if is_static_frame {
+                        let cap_rev = s.caption.as_ref().map_or(0, |c| c.revision);
+                        let key = if s.cursor_visible {
+                            (
+                                s.cursor_current.0.round() as i32,
+                                s.cursor_current.1.round() as i32,
+                                studio::active_id(&s, now),
+                                cap_rev, s.notes.len(),
+                            )
+                        } else {
+                            (-1, -1, "caption-only", cap_rev, s.notes.len())
+                        };
+                        if last_static_key == Some(key) && last_had_content {
+                            false
+                        } else {
+                            last_static_key = Some(key);
+                            pixels.fill(0);
+                            render_overlay(pixels, w as usize, h as usize, &s, now);
+                            true
+                        }
+                    } else {
+                        last_static_key = None;
+                        pixels.fill(0);
+                        render_overlay(pixels, w as usize, h as usize, &s, now);
+                        true
+                    }
+                } else if last_had_content {
+                    last_static_key = None;
+                    pixels.fill(0);
+                    true
+                } else {
+                    last_static_key = None;
+                    false
+                };
+                (active, rendered)
             } else {
-                false
+                last_static_key = None;
+                (false, false)
             };
 
-            if need_restore_cursor {
-                crate::cursor_cloak::restore_os_cursor_sync();
-            } else if need_cloak_voice {
-                crate::cursor_cloak::clear_physical_mouse_touched();
-                crate::cursor_cloak::cloak_os_cursor();
-            }
-
-            if has_content || last_had_content {
-                let _ = UpdateLayeredWindow(
+            if did_render {
+                if UpdateLayeredWindow(
                     hwnd,
                     screen_dc,
                     Some(&pt_dst),
@@ -1002,11 +1324,31 @@ fn overlay_thread(
                     COLORREF(0),
                     Some(&blend),
                     ULW_ALPHA,
-                );
+                ).is_err(){break}
+                crate::cursor_cloak::overlay_ready(true);
                 last_had_content = has_content;
             }
 
-            thread::sleep(Duration::from_millis(CAPTURE_POLL_MS)); // ~60 FPS smooth animations
+            let (high_rate, idle_static) = state
+                .lock()
+                .map(|s| {
+                    let hr = s.is_cursor_in_flight(now)
+                        || (s.cursor_motion_enabled() && s.motion.moving())
+                        || !s.ripples.is_empty()
+                        || (s.persistent_cursor_active
+                            && now.duration_since(s.last_user_move) < Duration::from_millis(180));
+                    (hr, last_static_key.is_some() || !has_content)
+                })
+                .unwrap_or((false, true));
+            let delay = if high_rate {
+                // Include rasterization and UpdateLayeredWindow in the frame budget.
+                motion::FRAME.saturating_sub(now.elapsed())
+            } else if idle_static {
+                Duration::from_millis(28)
+            } else {
+                Duration::from_millis(CAPTURE_POLL_MS.max(24))
+            };
+            if !delay.is_zero() { thread::sleep(delay); }
         }
 
         crate::cursor_cloak::restore_os_cursor_sync();
@@ -1025,6 +1367,7 @@ fn render_overlay(buf: &mut [u32], w: usize, h: usize, state: &OverlayState, now
         draw_side_screen_glow(buf, w, h, state.side_glow_alpha, anim_secs, state.rim_mode);
     }
 
+    for note in &state.notes { note.paint(buf,w,h,now); }
     let mut labels = LabelLayout::new(state, now);
     // 2. Guide boxes (corner brackets + soft outline)
     for b in &state.boxes {
@@ -1115,13 +1458,14 @@ fn render_overlay(buf: &mut [u32], w: usize, h: usize, state: &OverlayState, now
 
     // 5. Click ripples (frosted ice-blue dual ring)
     for r in &state.ripples {
-        let t = (now.duration_since(r.created).as_secs_f32() / 0.58).clamp(0.0, 1.0);
-        let ease = 1.0 - (1.0 - t).powi(3);
-        let rad = 8.0 + ease * 48.0;
-        let a = ((1.0 - t) * 225.0) as u8;
+        let t = (now.saturating_duration_since(r.created).as_secs_f32()
+            / motion::RIPPLE_LIFE.as_secs_f32()).clamp(0., 1.);
+        let rad = 8.0 + 72.0 * t;
+        let a = ((1.0 - t) * 198.0) as u8;
         let (cr, cg, cb) = r.color;
-        draw_ring(buf, w, h, r.x, r.y, rad, 3.0, cr, cg, cb, a);
-        draw_ring(buf, w, h, r.x, r.y, (rad * 0.62).max(4.0), 1.8, 224, 242, 254, a / 2);
+        draw_soft_disc(buf, w, h, r.x, r.y, rad, 186, 230, 253, a / 5);
+        draw_ring(buf, w, h, r.x, r.y, rad, 2.0, 186, 230, 253, a);
+        draw_ring(buf, w, h, r.x, r.y, rad * 0.62, 1.4, cr, cg, cb, a / 2);
     }
 
     // 5b. Frosted glass stardust & click-burst particles
@@ -1142,6 +1486,7 @@ fn render_overlay(buf: &mut [u32], w: usize, h: usize, state: &OverlayState, now
         state.hud_hwnd == 0 || crate::a11y::foreground_hwnd() != state.hud_hwnd;
     if state.cursor_enabled
         && outside_quickshot
+        && !crate::safety::is_takeover_triggered()
         && now < state.voice_listening_until
         && !state.ai_session_active
         && !state.is_cursor_in_flight(now)
@@ -1152,6 +1497,9 @@ fn render_overlay(buf: &mut [u32], w: usize, h: usize, state: &OverlayState, now
     } else if state.cursor_enabled && state.cursor_visible {
         draw_frosted_ai_cursor(buf, w, h, state, now, anim_secs);
     }
+
+    // 7. Transparent live caption for agent questions, replies, and permission requests
+    caption::paint_caption(buf, w, h, state, now);
 }
 
 fn draw_side_screen_glow(
@@ -1342,44 +1690,27 @@ fn draw_frosted_ai_cursor(
     now: Instant,
     anim_secs: f32,
 ) {
+    if !state.cursor_motion_enabled() {
+        studio::paint(buf, w, h, state, now, 42., 0.);
+        return;
+    }
+    let motion = &state.motion;
+    let (hx, hy) = motion.halo;
+    let (dx, dy) = motion.dot;
+    let halo_r = 22.0 + (anim_secs * 3.2).sin() * 0.8;
+    draw_soft_disc(buf, w, h, hx, hy, halo_r, 186, 230, 253, 38);
+    draw_ring(buf, w, h, hx, hy, halo_r, 1.4, 224, 242, 254, 115);
 
+    // Fade the bead near the hotspot so it never masks a precise click.
+    // A manually pinned dot-follower ANI has its own bead.
+    let separation = (dx-state.cursor_current.0).hypot(dy-state.cursor_current.1);
+    let fade = ((separation - 4.) / 6.).clamp(0., 1.);
+    if fade > 0. && studio::active_id(state, now) != "dot-follower" {
+        draw_soft_disc(buf, w, h, dx, dy, 6.0, 240, 249, 255, (210.*fade) as u8);
+        draw_ring(buf, w, h, dx, dy, 4.5, 1.0, 255, 255, 255, (220.*fade) as u8);
+    }
 
-    // 1. Trailing frosted spring halo (pulseSoft)
-    let base_halo_r = if state.cursor_style == AiCursorStyle::Hand {
-        21.0
-    } else {
-        15.5
-    };
-    let halo_r = base_halo_r + (anim_secs * 3.2).sin() * 1.5;
-    draw_soft_disc(buf, w, h, state.halo_pos.0, state.halo_pos.1, halo_r, 56, 189, 248, 42);
-    draw_ring(
-        buf,
-        w,
-        h,
-        state.halo_pos.0,
-        state.halo_pos.1,
-        halo_r,
-        1.8,
-        186,
-        230,
-        253,
-        78,
-    );
-
-    // 2. Trailing spring dot-follower bead
-    draw_soft_disc(buf, w, h, state.dot_pos.0, state.dot_pos.1, 5.2, 125, 211, 252, 85);
-    draw_soft_disc(buf, w, h, state.dot_pos.0, state.dot_pos.1, 2.8, 255, 255, 255, 225);
-
-    // 3. Scale and tilt around the hotspot without altering the input point.
-    let squish = if now < state.click_squish_until {
-        let frac = (state.click_squish_until.duration_since(now).as_secs_f32() / 0.165)
-            .clamp(0.0, 1.0);
-        1.0 - 0.14 * frac
-    } else {
-        1.0
-    };
-    let tilt = (state.cursor_vel_x * 0.85).clamp(-18.0, 18.0).to_radians();
-    studio::paint(buf, w, h, state, now, 42.0 * squish, tilt);
+    studio::paint(buf, w, h, state, now, 42.0 * motion.scale(), motion.tilt());
 }
 
 fn blend_px(buf: &mut [u32], w: usize, h: usize, x: i32, y: i32, r: u8, g: u8, b: u8, a: u8) {
@@ -1485,6 +1816,58 @@ fn draw_line(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn spring_effects_require_live_pointer_ownership() {
+        let mut s = OverlayState::new(320, 200);
+        s.cursor_visible = true;
+        s.rim_mode = RimMode::AiActiveBlue;
+        assert!(!s.cursor_motion_enabled());
+        s.ai_owns_cursor = true;
+        assert!(s.cursor_motion_enabled());
+        s.cursor_enabled = false;
+        assert!(!s.cursor_motion_enabled());
+        s.cursor_enabled = true;
+        for mode in [RimMode::GuideCyan, RimMode::Hidden] {
+            s.rim_mode = mode;
+            assert!(!s.cursor_motion_enabled());
+        }
+    }
+
+    #[test]
+    fn elastic_landing_stays_on_target_and_clears_on_pause() {
+        let mut s = OverlayState::new(320, 200);
+        let start = Instant::now();
+        s.cursor_enabled = true;
+        s.cursor_visible = true;
+        s.ai_owns_cursor = true;
+        s.rim_mode = RimMode::AiActiveBlue;
+        s.cursor_style = AiCursorStyle::Hand;
+        s.motion = motion::Motion::new((12., 20.), start);
+        let target = s.cursor_current;
+        let now = start + motion::FRAME;
+        s.motion.advance(target, now);
+        s.motion.click(now);
+        assert!(s.motion.tilt() > 0. && s.motion.scale() < 1.);
+        let mut tilted = vec![0; 320*200];
+        let mut plain = tilted.clone();
+        studio::paint(&mut tilted, 320, 200, &s, now, 42., s.motion.tilt());
+        studio::paint(&mut plain, 320, 200, &s, now, 42., 0.);
+        assert_ne!(tilted, plain);
+        assert_eq!(target, s.cursor_current);
+        s.ripples.push(ClickRipple { x:target.0, y:target.1, color:(56,189,248), created:now });
+        let state = Arc::new(Mutex::new(s));
+        let handle = OverlayHandle {
+            state: Arc::clone(&state),
+            excluded_from_capture: Arc::new(AtomicBool::new(false)),
+            stop_flag: Arc::new(AtomicBool::new(false)),
+        };
+        handle.set_rim_mode(RimMode::Hidden);
+        let s = state.lock().unwrap();
+        assert!(!s.motion.moving());
+        assert!(s.ripples.is_empty());
+        assert_eq!(s.cursor_current, target);
+    }
 
     #[test]
     fn side_glow_renders_edges_without_top_or_bottom_bar() {
@@ -1615,8 +1998,21 @@ fn draw_label_pill(
     let char_w = 6 * scale;
     let pad_x = 8;
     let pad_y = 5;
-    let pill_w = (clean.chars().count() as i32) * char_w + pad_x * 2;
-    let pill_h = 7 * scale + pad_y * 2;
+    // Keep GDI out of the animation loop after the first frame of a label.
+    type Mask = std::rc::Rc<(usize,usize,Vec<u8>)>;
+    thread_local! {
+        static LABELS: std::cell::RefCell<std::collections::VecDeque<(String, Mask)>> = Default::default();
+    }
+    let mask=LABELS.with(|cache|{
+        let mut entries=cache.borrow_mut();
+        if let Some((_,m))=entries.iter().find(|(k,_)|k==&clean){return Some(m.clone())}
+        let m=std::rc::Rc::new(caption::render_mask(&clean,21,500,640,48,true)?);
+        if entries.len()>=16{entries.pop_front();}
+        entries.push_back((clean.clone(),m.clone()));
+        Some(m)
+    });
+    let pill_w = mask.as_ref().map_or(clean.chars().count() as i32*char_w,|m|m.0 as i32) + pad_x * 2;
+    let pill_h = mask.as_ref().map_or(7*scale,|m|m.1 as i32) + pad_y * 2;
     let Some((x0,y0)) = layout.place((w as i32,h as i32),(x,y),(pill_w,pill_h)) else { return; };
 
     let bg_a = (218.0 * fade) as u8;
@@ -1631,6 +2027,15 @@ fn draw_label_pill(
         }
     }
 
+    if let Some(mask)=mask {
+        for (i,&alpha) in mask.2.iter().enumerate(){
+            if alpha!=0 {
+                blend_px(buf,w,h,x0+pad_x+(i%mask.0) as i32,y0+pad_y+(i/mask.0) as i32,
+                    235,245,255,(alpha as f32*fade) as u8);
+            }
+        }
+        return;
+    }
     let text_a = (250.0 * fade) as u8;
     for (ci, ch) in clean.chars().enumerate() {
         let glyph = glyph_5x7(ch);
@@ -1740,4 +2145,80 @@ fn animated_overlay_renders_with_a_stationary_hotspot() {
     render_overlay(&mut second,240,180,&state,state.anim_epoch+Duration::from_millis(300));
     assert_ne!(first,second);
     assert_eq!(origin,state.cursor_current);
+}
+
+#[test]
+fn persistent_cursor_survives_end_session_until_release() {
+    let state = Arc::new(Mutex::new(OverlayState::new(320, 200)));
+    let handle = OverlayHandle {
+        state: Arc::clone(&state),
+        excluded_from_capture: Arc::new(AtomicBool::new(false)),
+        stop_flag: Arc::new(AtomicBool::new(false)),
+    };
+    {
+        let mut s = state.lock().unwrap();
+        s.cursor_enabled = true;
+        s.persistent_cursor_active = true;
+        s.ai_session_active = true;
+        s.ai_owns_cursor = true;
+        s.cursor_visible = true;
+        s.cursor_style = AiCursorStyle::Hand;
+    }
+    handle.pointer_result(true);
+    handle.end_ai_cursor_session();
+    {
+        let s = state.lock().unwrap();
+        assert!(s.persistent_cursor_active);
+        assert!(s.cursor_visible);
+        assert!(s.ai_owns_cursor);
+        assert!(!s.ai_session_active);
+        assert_eq!(s.cursor_style, AiCursorStyle::Normal);
+    }
+    handle.set_persistent_cursor(false);
+    {
+        let s = state.lock().unwrap();
+        assert!(!s.persistent_cursor_active);
+        assert!(!s.cursor_visible);
+        assert!(!s.ai_owns_cursor);
+    }
+}
+
+#[test]
+fn invalid_unicode_color_is_ignored() {
+    assert!(parse_color_hex(Some("aébcd")).is_none());
+}
+
+#[test]
+fn stopping_recording_preserves_pending_notice() {
+    let mut s = OverlayState::new(1920,1080);
+    s.pending_caption = Some(CaptionKind::Notice);
+    s.caption_rev = 7;
+    s.invalidate_caption(CaptionKind::Recording);
+    assert_eq!(s.pending_caption,Some(CaptionKind::Notice));
+    assert_eq!(s.caption_rev,7);
+    s.pending_caption = Some(CaptionKind::Recording);
+    s.invalidate_caption(CaptionKind::Recording);
+    assert!(s.pending_caption.is_none());
+    assert_ne!(s.caption_rev,7);
+}
+
+#[test]
+fn display_restart_keeps_overlay_preferences() {
+    let mut s = OverlayState::new(1920, 1080);
+    s.desktop_origin = (0, 0);
+    s.rim_enabled = false;
+    s.rim_mode = RimMode::GuideCyan;
+    s.circles.push(OverlayCircle {
+        x: 25.,
+        y: 40.,
+        radius: 26.,
+        label: None,
+        color: (0, 0, 0),
+        created: Instant::now(),
+        ttl: Duration::from_secs(1),
+    });
+    s.resize_surface((-1920, 0, 3840, 1080));
+    assert_eq!(s.circles[0].x, 1945.);
+    assert_eq!(s.rim_mode, RimMode::GuideCyan);
+    assert!(!s.rim_enabled);
 }

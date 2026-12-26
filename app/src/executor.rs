@@ -34,12 +34,13 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     VK_MENU, VK_NEXT, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SPACE, VK_TAB, VK_UP,
 };
 use windows::Win32::Foundation::POINT;
-use windows::Win32::UI::WindowsAndMessaging::{GetCursorPos, GetSystemMetrics, SM_CXSCREEN, SM_CYSCREEN};
+use windows::Win32::UI::WindowsAndMessaging::{GetCursorPos, GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN};
 
 pub struct ExecResult {
     pub message: String,
     pub was_os_input: bool,
     pub interrupted: bool,
+    pub lookup_miss: bool,
     pub t4_os_accepted: Option<Instant>,
     pub t5_verified: Option<Instant>,
     pub new_window: Option<WindowIdentity>,
@@ -51,6 +52,7 @@ impl ExecResult {
             message: message.into(),
             was_os_input: false,
             interrupted: false,
+            lookup_miss: false,
             t4_os_accepted: None,
             t5_verified: None,
             new_window: None,
@@ -62,6 +64,7 @@ impl ExecResult {
             message: reason.into(),
             was_os_input: false,
             interrupted: true,
+            lookup_miss: false,
             t4_os_accepted: None,
             t5_verified: None,
             new_window: None,
@@ -73,6 +76,7 @@ impl ExecResult {
             message: "Input cancelled by session stop".into(),
             was_os_input: true,
             interrupted: true,
+            lookup_miss: false,
             t4_os_accepted: None,
             t5_verified: None,
             new_window: None,
@@ -89,9 +93,13 @@ pub fn execute_command(
     overlay: &OverlayHandle,
     guard: &InputGuard,
     expected_window: Option<&WindowIdentity>,
-    check_point: bool,
+    _check_point: bool,
     target: Option<&crate::protocol::UiElement>,
     editable_focus: Option<&FocusedEditable>,
+    approved_cross_window_dest: Option<isize>,
+    allow_continue_paint: bool,
+    launch_search: bool,
+    cdp_port: Option<u16>,
 ) -> ExecResult {
     let wrong_window = || {
         expected_window
@@ -109,8 +117,8 @@ pub fn execute_command(
     };
     let (sw, sh) = unsafe {
         (
-            GetSystemMetrics(SM_CXSCREEN).max(1),
-            GetSystemMetrics(SM_CYSCREEN).max(1),
+            GetSystemMetrics(SM_CXVIRTUALSCREEN).max(1),
+            GetSystemMetrics(SM_CYVIRTUALSCREEN).max(1),
         )
     };
     let dpi_scale = unsafe { (GetDpiForSystem() as f64 / 96.0).max(1.0) };
@@ -123,6 +131,12 @@ pub fn execute_command(
     };
 
     match cmd {
+        ActionCommand::GuideNote { x,y,title,body,path,color } => {
+            match overlay.guide_note((*x,*y),title,body,path,color) {
+                Ok(()) => ExecResult::ok_guide("Animated screen guide queued. No app input."),
+                Err(msg) => ExecResult::failed(msg),
+            }
+        }
         ActionCommand::GuideCircle {
             x,
             y,
@@ -178,29 +192,105 @@ pub fn execute_command(
                 p1.0, p1.1, p2.0, p2.1
             ))
         }
+        ActionCommand::DomInspect => {
+            ExecResult::ok_guide("DOM inspection requires a validated dispatch context")
+        }
+        ActionCommand::DomClick { .. }
+        | ActionCommand::DomType { .. }
+        | ActionCommand::DomSelect { .. }
+        | ActionCommand::ExcelStatus | ActionCommand::ExcelSelectBlank | ActionCommand::ExcelClearLast
+        | ActionCommand::ExcelSelectRange { .. } | ActionCommand::ExcelClearRange { .. } | ActionCommand::ExcelCutRange { .. }
+        | ActionCommand::ClearLastText =>
+            ExecResult::failed("This edit requires a validated dispatch context"),
+        ActionCommand::SelectChromeProfile{..} | ActionCommand::LearnedClick{..}=>ExecResult::failed("Missing verified workflow target"),
+        ActionCommand::DragBetween{from,to}=>{
+            if control_mode==ControlMode::GuideOnly{return ExecResult::ok_guide(cmd.summary())}
+            let Some(win)=expected_window else {return ExecResult::failed("No bound drag window")};
+            let result=(||->Result<Instant,String>{
+                crate::native::verify_window_foreground(win)?;
+                let source=crate::a11y::resolve_target(from)?;
+                let destination=crate::a11y::resolve_target(to)?;
+                let center=|e:&crate::protocol::UiElement|{let (x,y)=e.center();norm_to_screen(x,y,sw,sh)};
+                let points=[center(&source),center(&destination)];
+                if points[0]==points[1]{return Err("Drag needs two distinct controls".into())}
+                drag_path(win,&points,guard,speed_mode,overlay,sw,sh,Some((&source,&destination)))
+            })();
+            match result {
+                Ok(t)=>ExecResult{message:"Drag sent. Inspect the destination.".into(),was_os_input:true,
+                    interrupted:false,lookup_miss:false,t4_os_accepted:Some(t),t5_verified:None,new_window:None},
+                Err(e)=>ExecResult::failed(e)
+            }
+        }
+        ActionCommand::Drag {
+            from_x,
+            from_y,
+            to_x,
+            to_y,
+            from_label,
+            to_label,
+            ..
+        } => {
+            let start = norm_to_screen(*from_x, *from_y, sw, sh);
+            let end = norm_to_screen(*to_x, *to_y, sw, sh);
+            if control_mode == ControlMode::GuideOnly {
+                overlay.add_arrow(
+                    start.0 as f32,
+                    start.1 as f32,
+                    end.0 as f32,
+                    end.1 as f32,
+                    from_label.clone().or_else(|| to_label.clone()),
+                );
+                return ExecResult::ok_guide(cmd.summary());
+            }
+            let Some(win) = expected_window else {
+                return ExecResult::failed("No bound drag window");
+            };
+            if start == end {
+                return ExecResult::failed("Drag needs two distinct points");
+            }
+            let result = (|| -> Result<Instant, String> {
+                crate::native::verify_window_foreground(win)?;
+                crate::a11y::validate_point(win.hwnd, start.0, start.1)?;
+                if let Some(dest_hwnd) = approved_cross_window_dest {
+                    drag_cross_window(
+                        win,
+                        dest_hwnd,
+                        start,
+                        end,
+                        guard,
+                        speed_mode,
+                        overlay,
+                        sw,
+                        sh,
+                    )
+                } else {
+                    // Within-window drag MUST NOT silently escalate to cross-window drop.
+                    crate::a11y::validate_point(win.hwnd, end.0, end.1)?;
+                    drag_path(win, &[start, end], guard, speed_mode, overlay, sw, sh, None)
+                }
+            })();
+            match result {
+                Ok(t) => ExecResult {
+                    message: format!(
+                        "Drag sent from ({}, {}) to ({}, {}). Inspect the destination.",
+                        start.0, start.1, end.0, end.1
+                    ),
+                    was_os_input: true,
+                    interrupted: false,
+                    lookup_miss: false,
+                    t4_os_accepted: Some(t),
+                    t5_verified: None,
+                    new_window: None,
+                },
+                Err(e) => ExecResult::failed(e),
+            }
+        }
         ActionCommand::MoveCursor { x, y } => {
             let px = norm_to_screen(*x, *y, sw, sh);
             let from_px = current_os_cursor_pos(sw, sh);
-            if control_mode == ControlMode::ActWithGuardrails {
-                overlay.begin_ai_cursor_session(from_px);
-                let glide_res = glide_mouse_to(px, speed_mode, overlay, guard, sw, sh);
-                overlay.end_ai_cursor_session();
-                if let Err(err) = glide_res {
-                    return err;
-                }
-                ExecResult {
-                    message: format!("Moved AI cursor to ({}, {})", px.0, px.1),
-                    was_os_input: true,
-                    interrupted: false,
-                    t4_os_accepted: Some(Instant::now()),
-                    t5_verified: None,
-                    new_window: None,
-                }
-            } else {
-                let (flight_dur, easing) = visual_glide_plan(from_px, px, speed_mode);
-                overlay.start_cursor_flight_from(from_px, px, flight_dur, easing);
-                ExecResult::ok_guide(format!("Moved AI cursor to ({}, {})", px.0, px.1))
-            }
+            let (duration, easing) = visual_glide_plan(from_px, px, speed_mode);
+            overlay.start_cursor_flight_from(from_px, px, duration, easing);
+            ExecResult::ok_guide("Moved overlay only")
         }
         ActionCommand::ClearOverlay => {
             overlay.clear_annotations();
@@ -225,6 +315,9 @@ pub fn execute_command(
                 ));
             }
 
+            if target.is_none() {
+                return ExecResult::failed("No verified control for click");
+            }
             if let Some(target) = target {
                 let bx = target.x / 1000.0 * sw as f32;
                 let by = target.y / 1000.0 * sh as f32;
@@ -249,13 +342,13 @@ pub fn execute_command(
                 return changed();
             }
             if let Some(target) = target {
-                if let Err(reason) = crate::a11y::verify_target(expected_hwnd, target) {
+                if let Err(reason) = crate::a11y::verify_at(expected_hwnd, target, Some(px)) {
                     return ExecResult::failed(reason);
                 }
                 if guard.stopped() {
                     return ExecResult::cancelled();
                 }
-            } else if check_point {
+            } else {
                 if let Err(reason) = crate::a11y::validate_point(expected_hwnd, px.0, px.1) {
                     return ExecResult::failed(reason);
                 }
@@ -266,28 +359,43 @@ pub fn execute_command(
             if guard.stopped() {
                 return ExecResult::cancelled();
             }
-            if wrong_window() {return changed();}
+            if wrong_window() {
+                return changed();
+            }
             match cmd {
                 ActionCommand::Click { .. } => {
-                    if !send_mouse_flags(MOUSEEVENTF_LEFTDOWN) {
-                        return rejected();
-                    }
+                    let release = match checked_down(expected_hwnd, px, guard, MOUSEEVENTF_LEFTDOWN) {
+                        Ok(release) => release,
+                        Err(e) => return ExecResult::failed(e),
+                    };
                     thread::sleep(Duration::from_millis(25));
-                    if !send_mouse_flags(MOUSEEVENTF_LEFTUP) {
+                    if release.finish().is_err() {
                         return rejected();
                     }
                     overlay.trigger_click_fx(px);
                 }
                 ActionCommand::DoubleClick { .. } => {
-                    for _ in 0..2 {
+                    for click in 0..2 {
+                        if wrong_window() {
+                            return changed();
+                        }
+                        if click == 1 {
+                            if let Some(target) = target {
+                                if let Err(e) = crate::a11y::verify_at(expected_hwnd, target, Some(px)) {
+                                    return ExecResult::failed(e);
+                                }
+                            }
+                        }
                         if guard.stopped() {
                             return ExecResult::cancelled();
                         }
-                        if !send_mouse_flags(MOUSEEVENTF_LEFTDOWN) {
-                            return rejected();
-                        }
+                        let release = match checked_down(expected_hwnd, px, guard, MOUSEEVENTF_LEFTDOWN)
+                        {
+                            Ok(release) => release,
+                            Err(e) => return ExecResult::failed(e),
+                        };
                         thread::sleep(Duration::from_millis(20));
-                        if !send_mouse_flags(MOUSEEVENTF_LEFTUP) {
+                        if release.finish().is_err() {
                             return rejected();
                         }
                         thread::sleep(Duration::from_millis(55));
@@ -295,11 +403,12 @@ pub fn execute_command(
                     overlay.trigger_click_fx(px);
                 }
                 ActionCommand::RightClick { .. } => {
-                    if !send_mouse_flags(MOUSEEVENTF_RIGHTDOWN) {
-                        return rejected();
-                    }
+                    let release = match checked_down(expected_hwnd, px, guard, MOUSEEVENTF_RIGHTDOWN) {
+                        Ok(release) => release,
+                        Err(e) => return ExecResult::failed(e),
+                    };
                     thread::sleep(Duration::from_millis(25));
-                    if !send_mouse_flags(MOUSEEVENTF_RIGHTUP) {
+                    if release.finish().is_err() {
                         return rejected();
                     }
                     overlay.trigger_click_fx(px);
@@ -311,13 +420,126 @@ pub fn execute_command(
                 message: format!("Executed {} at ({}, {})", cmd.summary(), px.0, px.1),
                 was_os_input: true,
                 interrupted: false,
+                lookup_miss: false,
                 t4_os_accepted: Some(now),
                 t5_verified: None,
                 new_window: None,
             }
         }
-        ActionCommand::Scroll { x, y, delta_y } => {
+        ActionCommand::VisualClick { x, y, label } => {
             let px = norm_to_screen(*x, *y, sw, sh);
+            if control_mode == ControlMode::GuideOnly {
+                let from_px = current_os_cursor_pos(sw, sh);
+                let (flight_dur, easing) = plan_for(px);
+                overlay.start_cursor_flight_from(from_px, px, flight_dur, easing);
+                let tag = if label.trim().is_empty() {
+                    "Click here".to_string()
+                } else {
+                    label.trim().to_string()
+                };
+                overlay.add_circle(px, 44.0, Some(tag), Some("cyan"));
+                return ExecResult::ok_guide(format!(
+                    "Guide Only: highlighted ({}, {}) instead of clicking",
+                    px.0, px.1
+                ));
+            }
+            if wrong_window() {
+                return changed();
+            }
+            if let Err(reason) = crate::a11y::validate_point(expected_hwnd, px.0, px.1) {
+                return ExecResult::failed(reason);
+            }
+            let before_crop = crate::capture::capture_region_bgra(px.0, px.1, 48).ok();
+            overlay.add_target_box(
+                (px.0 - 24) as f32,
+                (px.1 - 24) as f32,
+                48.0,
+                48.0,
+                Some(label.trim().to_string()),
+                Some("amber"),
+                Duration::from_millis(1400),
+            );
+            if let Err(err) = glide_mouse_to(px, speed_mode, overlay, guard, sw, sh) {
+                return err;
+            }
+            if guard.stopped() {
+                return ExecResult::cancelled();
+            }
+            if wrong_window() {
+                return changed();
+            }
+            if let Err(reason) = crate::a11y::validate_point(expected_hwnd, px.0, px.1) {
+                return ExecResult::failed(reason);
+            }
+            if !move_mouse_abs(px.0, px.1, sw, sh) {
+                return rejected();
+            }
+            if guard.stopped() {
+                return ExecResult::cancelled();
+            }
+            if wrong_window() {
+                return changed();
+            }
+            let release = match checked_down(expected_hwnd, px, guard, MOUSEEVENTF_LEFTDOWN) {
+                Ok(release) => release,
+                Err(e) => return ExecResult::failed(e),
+            };
+            thread::sleep(Duration::from_millis(25));
+            if release.finish().is_err() {
+                return rejected();
+            }
+            overlay.trigger_click_fx(px);
+            let accepted_at = Instant::now();
+            // 300 ms settle for non-UIA surface redraw before capturing after-click crop.
+            for _ in 0..12 {
+                if guard.stopped() {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(25));
+            }
+            let after_crop = crate::capture::capture_region_bgra(px.0, px.1, 48).ok();
+            let diff_note = match (before_crop.as_ref(), after_crop.as_ref()) {
+                (Some(before), Some(after)) => {
+                    let diff = crate::capture::compare_crops(before, after);
+                    if diff.visually_changed {
+                        format!(
+                            "target region pixels changed ({:.1}%, {}/{} px), semantic effect unverified",
+                            diff.changed_ratio * 100.0,
+                            diff.changed_pixels,
+                            diff.total_pixels
+                        )
+                    } else {
+                        format!(
+                            "target region appeared unchanged ({}/{} px), effect unverified",
+                            diff.changed_pixels, diff.total_pixels
+                        )
+                    }
+                }
+                _ => "visual diff unavailable, effect unverified".to_string(),
+            };
+            // Always report t5_verified: None (verified: false) because pixel comparison cannot prove semantic UI state.
+            ExecResult {
+                message: format!(
+                    "Visual click sent on \"{}\" at ({}, {}); {}",
+                    label.trim(),
+                    px.0,
+                    px.1,
+                    diff_note
+                ),
+                was_os_input: true,
+                interrupted: false,
+                lookup_miss: false,
+                t4_os_accepted: Some(accepted_at),
+                t5_verified: None,
+                new_window: None,
+            }
+        }
+        ActionCommand::Scroll { x, y, delta_y, .. } => {
+            let px = match (x, y) {
+                (Some(nx), Some(ny)) => norm_to_screen(*nx, *ny, sw, sh),
+                _ => crate::a11y::window_interior_center(expected_hwnd)
+                    .unwrap_or_else(|| norm_to_screen(500.0, 500.0, sw, sh)),
+            };
             if control_mode == ControlMode::GuideOnly {
                 let from_px = current_os_cursor_pos(sw, sh);
                 let (flight_dur, easing) = plan_for(px);
@@ -333,26 +555,41 @@ pub fn execute_command(
             if wrong_window() {
                 return changed();
             }
-            if check_point {
-                if let Err(reason) = crate::a11y::validate_point(expected_hwnd, px.0, px.1) {
-                    return ExecResult::failed(reason);
-                }
+            if let Err(reason) = crate::a11y::validate_point(expected_hwnd, px.0, px.1) {
+                return ExecResult::failed(reason);
             }
             if !move_mouse_abs(px.0, px.1, sw, sh) {
                 return rejected();
             }
-            if guard.stopped() {
-                return ExecResult::cancelled();
-            }
-            if !send_mouse_wheel(*delta_y) {
-                return rejected();
+            let (step_delta, notches) = scroll_wheel_notches(*delta_y);
+            for n in 0..notches {
+                if guard.stopped() {
+                    return ExecResult::cancelled();
+                }
+                if wrong_window() {
+                    return changed();
+                }
+                if !send_mouse_wheel(step_delta) {
+                    return rejected();
+                }
+                if n + 1 < notches {
+                    thread::sleep(Duration::from_millis(18));
+                }
             }
             let now = Instant::now();
             overlay.add_ripple(px, (56, 189, 248));
             ExecResult {
-                message: format!("Scrolled {} at ({}, {})", delta_y, px.0, px.1),
+                message: format!(
+                    "Scrolled {} ({} notch{}) at ({}, {})",
+                    delta_y,
+                    notches,
+                    if notches == 1 { "" } else { "es" },
+                    px.0,
+                    px.1
+                ),
                 was_os_input: true,
                 interrupted: false,
+                lookup_miss: false,
                 t4_os_accepted: Some(now),
                 t5_verified: None,
                 new_window: None,
@@ -364,10 +601,29 @@ pub fn execute_command(
             ..
         } => {
             if control_mode == ControlMode::GuideOnly {
-                return ExecResult::ok_guide(format!("Guide Only: would type \"{}\"", text));
+                return ExecResult::ok_guide(cmd.summary());
             }
             let Some(focus_target) = editable_focus else {
                 return ExecResult::failed("Refused to type without verified editable focus");
+            };
+            if focus_target.role == "DataItem" {
+                if guard.stopped() || wrong_window() { return changed(); }
+                if let Err(reason) = crate::a11y::fill_excel_cell(focus_target, text, guard) {
+                    return ExecResult::failed(reason);
+                }
+                // Excel commits directly. A synthetic Enter would move the selection.
+                let now = Instant::now();
+                return ExecResult {
+                    message: "Excel cell value committed and verified".into(),
+                    was_os_input: true, interrupted: false, lookup_miss: false,
+                    t4_os_accepted: None, t5_verified: Some(now), new_window: None,
+                };
+            }
+            let is_custom_surface = focus_target.role == "CustomSurface";
+            let candidate = if is_custom_surface {
+                None
+            } else {
+                crate::a11y::text_edit::begin(focus_target, text, press_enter.unwrap_or(false))
             };
             struct TypingStyleGuard<'a>(&'a OverlayHandle);
             impl Drop for TypingStyleGuard<'_> {
@@ -382,7 +638,7 @@ pub fn execute_command(
             let char_count = text.chars().count();
             let mut chars = text.chars().peekable();
             let chunk = if speed_mode == SpeedMode::Fast && char_count > 64 {
-                24
+                4
             } else {
                 1
             };
@@ -405,7 +661,10 @@ pub fn execute_command(
                     return changed();
                 }
                 if let Err(reason) = crate::a11y::verify_editable_still_focused(focus_target) {
-                    return ExecResult::failed(reason);
+                    let mut failure = ExecResult::failed(reason);
+                    failure.t4_os_accepted = t4;
+                    failure.was_os_input = t4.is_some();
+                    return failure;
                 }
                 events.clear();
                 for c in chars.by_ref().take(chunk) {
@@ -432,7 +691,10 @@ pub fn execute_command(
                     return changed();
                 }
                 if let Err(reason) = crate::a11y::verify_editable_still_focused(focus_target) {
-                    return ExecResult::failed(reason);
+                    let mut failure = ExecResult::failed(reason);
+                    failure.t4_os_accepted = t4;
+                    failure.was_os_input = t4.is_some();
+                    return failure;
                 }
                 if guard.stopped() || wrong_window() {return changed();}
                 if !send_vk(VK_RETURN, false) {
@@ -443,14 +705,61 @@ pub fn execute_command(
                     return rejected();
                 }
             }
+            let verified=candidate.is_some_and(|id| crate::a11y::text_edit::record(id,focus_target,text,guard));
             let now = Instant::now();
             ExecResult {
-                message: format!("Typed {} chars", text.chars().count()),
+                message: if verified {format!("Verified {} characters in the previously empty field", char_count)}
+                    else {format!("Sent {} characters. Destination value unverified.", char_count)},
                 was_os_input: true,
                 interrupted: false,
+                lookup_miss: false,
                 t4_os_accepted: t4.or(Some(now)),
-                t5_verified: None,
+                t5_verified: verified.then_some(now),
                 new_window: None,
+            }
+        }
+        ActionCommand::FillTable {
+            styled,
+            headers,
+            rows,
+            start_x,
+            start_y,
+            ..
+        } => {
+            if control_mode == ControlMode::GuideOnly {
+                let total = rows.len() + usize::from(!headers.is_empty());
+                return ExecResult::ok_guide(format!("Guide Only: would fill {total}-row table"));
+            }
+            let matrix = match crate::protocol::validate_table_matrix(headers, rows) {
+                Ok(m) => m,
+                Err(e) => return ExecResult::failed(e),
+            };
+            let Some(win) = expected_window else {
+                return ExecResult::failed("No target window bound for fill_table");
+            };
+            if let Err(e) = crate::native::verify_window_foreground(win) {
+                return ExecResult::failed(e);
+            }
+            if !win.process.eq_ignore_ascii_case("excel.exe") {
+                return ExecResult::failed("Table entry requires Excel with verifiable cell readback. No keys sent.");
+            }
+            if start_x.is_some() || start_y.is_some() {
+                return ExecResult::failed("Select the first blank Excel cell before filling. Coordinate starts are disabled.");
+            }
+            match crate::a11y::fill_excel_table(win, &matrix, *styled, !headers.is_empty(), guard) {
+                Ok(msg) => {
+                    let now = Instant::now();
+                    ExecResult {
+                        message: msg,
+                        was_os_input: true,
+                        interrupted: false,
+                        lookup_miss: false,
+                        t4_os_accepted: None,
+                        t5_verified: Some(now),
+                        new_window: None,
+                    }
+                }
+                Err(e) => ExecResult::failed(e),
             }
         }
         ActionCommand::Hotkey { keys, .. } => {
@@ -464,6 +773,14 @@ pub fn execute_command(
             if vks.is_empty() || vks.len() != keys.len() || keys.len() > 8 {
                 return ExecResult::failed(format!("Unknown hotkey keys: {}", keys.join("+")));
             }
+            let clip_verb = clipboard_hotkey_verb(keys);
+            if clip_verb.is_some() {
+                overlay.set_cursor_style(AiCursorStyle::Copy);
+            } else if keys.len() == 2 && keys.iter().any(|k| k.eq_ignore_ascii_case("v"))
+                && keys.iter().any(|k| k.eq_ignore_ascii_case("ctrl") || k.eq_ignore_ascii_case("control")) {
+                overlay.set_cursor_style(AiCursorStyle::Paste);
+            }
+            let before_clip_seq = clip_verb.map(|_| clipboard_sequence_number());
             for (i, vk) in vks.iter().enumerate() {
                 if guard.stopped() || wrong_window() {
                     for held in vks[..i].iter().rev() {
@@ -492,89 +809,391 @@ pub fn execute_command(
                 return rejected();
             }
             let now = Instant::now();
+            if let (Some(verb), Some(before_seq)) = (clip_verb, before_clip_seq) {
+                let mut updated = false;
+                for _ in 0..9 {
+                    if guard.stopped() {
+                        break;
+                    }
+                    if clipboard_sequence_number() != before_seq {
+                        updated = true;
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(20));
+                }
+                let excel_cut = verb == "Cut" && expected_window
+                    .is_some_and(|w| w.process.eq_ignore_ascii_case("excel.exe"));
+                return ExecResult {
+                    message: if updated && excel_cut {
+                        "Excel clipboard changed. Source removal unverified. Use excel_cut_range to check cut mode.".into()
+                    } else if updated {
+                        format!("Checked · {verb} to clipboard")
+                    } else {
+                        format!(
+                            "Sent hotkey {} · clipboard unchanged (state_unchanged)",
+                            keys.join("+")
+                        )
+                    },
+                    was_os_input: true,
+                    interrupted: false,
+                    lookup_miss: false,
+                    t4_os_accepted: Some(now),
+                    t5_verified: (updated && !excel_cut).then(Instant::now),
+                    new_window: None,
+                };
+            }
             ExecResult {
-                message: format!("Sent hotkey {}", keys.join("+")),
+                message: format!("Sent hotkey {}. Result unverified. Inspect before claiming a change.", keys.join("+")),
                 was_os_input: true,
                 interrupted: false,
+                lookup_miss: false,
                 t4_os_accepted: Some(now),
                 t5_verified: None,
                 new_window: None,
             }
         }
-        ActionCommand::OpenApp { .. }
+        ActionCommand::Zoom {
+            direction,
+            steps,
+            ..
+        } => {
+            let dir = direction.trim().to_ascii_lowercase();
+            let (style, key_vk, label) = match dir.as_str() {
+                "in" => (AiCursorStyle::ZoomIn, VIRTUAL_KEY(0xBB), "Zoom in"),
+                "out" => (AiCursorStyle::ZoomOut, VIRTUAL_KEY(0xBD), "Zoom out"),
+                "reset" => (AiCursorStyle::Normal, VIRTUAL_KEY(b'0' as u16), "Reset zoom"),
+                _ => return ExecResult::failed("Zoom direction must be in, out, or reset"),
+            };
+            let count = if dir == "reset" {
+                1usize
+            } else {
+                steps.unwrap_or(1).clamp(1, 5) as usize
+            };
+            let center = crate::a11y::window_interior_center(expected_hwnd)
+                .unwrap_or_else(|| norm_to_screen(500.0, 500.0, sw, sh));
+            if control_mode == ControlMode::GuideOnly {
+                let from_px = current_os_cursor_pos(sw, sh);
+                let (flight_dur, easing) = plan_for(center);
+                overlay.set_cursor_style(style);
+                overlay.start_cursor_flight_from(from_px, center, flight_dur, easing);
+                overlay.add_circle(center, 36.0, Some(label.into()), Some("cyan"));
+                return ExecResult::ok_guide(format!("Guide only · {}", cmd.summary()));
+            }
+            if wrong_window() {
+                return changed();
+            }
+            if let Err(err) = glide_with_style(center, speed_mode, overlay, guard, sw, sh, style) {
+                return err;
+            }
+            struct ResetZoomStyle<'a>(&'a OverlayHandle);
+            impl Drop for ResetZoomStyle<'_> {
+                fn drop(&mut self) {
+                    self.0.set_cursor_style(AiCursorStyle::Normal);
+                }
+            }
+            let _reset = ResetZoomStyle(overlay);
+            overlay.set_cursor_style(style);
+            let mut t4 = None;
+            for i in 0..count {
+                if guard.stopped() {
+                    return ExecResult::cancelled();
+                }
+                if wrong_window() {
+                    return changed();
+                }
+                if !send_vk(VK_CONTROL, false) {
+                    return rejected();
+                }
+                thread::sleep(Duration::from_millis(12));
+                if guard.stopped() || wrong_window() {
+                    let _ = send_vk(VK_CONTROL, true);
+                    return if guard.stopped() {
+                        ExecResult::cancelled()
+                    } else {
+                        changed()
+                    };
+                }
+                let ok_down = send_vk(key_vk, false);
+                thread::sleep(Duration::from_millis(15));
+                let ok_up = send_vk(key_vk, true);
+                thread::sleep(Duration::from_millis(12));
+                let ok_ctrl = send_vk(VK_CONTROL, true);
+                if !ok_down || !ok_up || !ok_ctrl {
+                    return rejected();
+                }
+                if t4.is_none() {
+                    t4 = Some(Instant::now());
+                }
+                if i + 1 < count {
+                    thread::sleep(Duration::from_millis(45));
+                }
+            }
+            overlay.add_ripple(center, (56, 189, 248));
+            ExecResult {
+                message: format!(
+                    "{label} sent ({count} step{}).",
+                    if count == 1 { "" } else { "s" }
+                ),
+                was_os_input: true,
+                interrupted: false,
+                lookup_miss: false,
+                t4_os_accepted: t4,
+                t5_verified: None,
+                new_window: None,
+            }
+        }
+        ActionCommand::ManageWindow {
+            op,
+            dx,
+            dy,
+            x,
+            y,
+            width,
+            height,
+            window_id,
+            title,
+        } => {
+            if control_mode == ControlMode::GuideOnly {
+                if let Some(win) = expected_window {
+                    if let Ok(geo) = crate::native::inspect_window_geometry(win.hwnd) {
+                        overlay.add_circle(
+                            geo.anchor_point(),
+                            36.0,
+                            Some(cmd.summary()),
+                            Some("cyan"),
+                        );
+                    }
+                }
+                return ExecResult::ok_guide(format!("Guide only · {}", cmd.summary()));
+            }
+            if guard.stopped() {
+                return ExecResult::cancelled();
+            }
+            if let Some(win) = expected_window {
+                if let Ok(geo) = crate::native::inspect_window_geometry(win.hwnd) {
+                    if geo.state != "minimized" {
+                        let _ = glide_mouse_to(
+                            geo.anchor_point(),
+                            speed_mode,
+                            overlay,
+                            guard,
+                            sw,
+                            sh,
+                        );
+                        if guard.stopped() {
+                            return ExecResult::cancelled();
+                        }
+                    }
+                }
+            }
+            match crate::native::manage_window(
+                expected_window,
+                op,
+                *dx,
+                *dy,
+                *x,
+                *y,
+                *width,
+                *height,
+                window_id.as_deref(),
+                title.as_deref(),
+            ) {
+                Ok((msg, new_win, t4, verified)) => {
+                    crate::a11y::invalidate_cache();
+                    ExecResult {
+                        message: msg,
+                        was_os_input: true,
+                        interrupted: false,
+                        lookup_miss: false,
+                        t4_os_accepted: Some(t4),
+                        t5_verified: verified.then(Instant::now),
+                        new_window: Some(new_win),
+                    }
+                }
+                Err(reason) => ExecResult::failed(reason),
+            }
+        }
+        ActionCommand::PriceFilter {min,max,currency,site,..} => {
+            if control_mode == ControlMode::GuideOnly {
+                return ExecResult::ok_guide(format!("Guide only · {}", cmd.summary()));
+            }
+            let Some(w) = expected_window else {return ExecResult::failed("Missing shopping tab");};
+            let accepted = std::cell::Cell::new(None);
+            let result = crate::browser_nav::price::apply(w,*min,*max,currency.as_deref(),
+                site.as_deref(),speed_mode,overlay,guard,&accepted);
+            let t4 = accepted.get();
+            match result {
+                Ok((message, win)) => ExecResult {
+                    message, was_os_input:t4.is_some(), interrupted:false, lookup_miss:false,
+                    t4_os_accepted:t4, t5_verified:Some(Instant::now()), new_window:Some(win),
+                },
+                Err(reason) => ExecResult { was_os_input:t4.is_some(), t4_os_accepted:t4, ..ExecResult::failed(reason) },
+            }
+        }
+        ActionCommand::SearchWindows{..} | ActionCommand::DismissWindowsSearch | ActionCommand::BlenderGeneral | ActionCommand::BlenderTask{..}
+        | ActionCommand::OpenApp { .. }
+        | ActionCommand::LocalFile { .. } | ActionCommand::DrawPicture { .. } | ActionCommand::EditPicture {..}
         | ActionCommand::OpenFolder { .. }
         | ActionCommand::FocusWindow { .. }
         | ActionCommand::OpenUrl { .. }
         | ActionCommand::NewTab
         | ActionCommand::CloseTab
         | ActionCommand::CloseWindow { .. }
+        | ActionCommand::OpenSearchResult { .. }
         | ActionCommand::BrowserSearch { .. } => {
             if control_mode == ControlMode::GuideOnly {
                 return ExecResult::ok_guide(format!("Guide only · {}", cmd.summary()));
             }
             let result = match cmd {
+                ActionCommand::SearchWindows{app,launch} => crate::app_search::search_windows(app,*launch,speed_mode,overlay,guard)
+                    .map(|(message,win,at)|(message,launch.then_some(win),at)),
+                ActionCommand::DismissWindowsSearch => expected_window.ok_or_else(||"Missing Windows Search target".to_string())
+                    .and_then(|w|crate::app_search::dismiss_search(w,guard))
+                    .map(|at|("Windows Search dismissed".into(),None,at)),
+                ActionCommand::BlenderTask{spec} => {
+                    let Some(win)=expected_window else{return ExecResult::failed("Missing Blender target")};
+                    return match crate::native::blender::run(win,spec,guard,speed_mode,overlay){
+                        Ok((message,verified))=>ExecResult{message,was_os_input:true,interrupted:false,lookup_miss:false,t4_os_accepted:Some(Instant::now()),t5_verified:verified.then(Instant::now),new_window:crate::native::verify_window_id_foreground(&win.window_id).ok()},
+                        Err(e)=>ExecResult::failed(e)
+                    }
+                }
+                ActionCommand::BlenderGeneral => expected_window.ok_or_else(||"Missing Blender editor".to_string())
+                    .and_then(|w|crate::native::blender::select_general(w,guard,speed_mode,overlay))
+                    .map(|(w,at)|("Selected General. The New File menu closed and the Blender workspace is visible.".into(),Some(w),at)),
                 ActionCommand::OpenApp { app } => {
                     crate::app_search::open_app_animated(app, speed_mode, overlay, guard)
                         .map(|(m, w, t)| (m, Some(w), t))
                 }
+                ActionCommand::EditPicture {ids,replacement,window_id} => match expected_window {
+                    Some(w) if allow_continue_paint && window_id.as_ref()==Some(&w.window_id) =>
+                        crate::native::documents::edits::edit(w,ids,replacement,guard,speed_mode,overlay)
+                            .map(|(m,w,t)|(m,Some(w),t)),
+                    _=>Err("A verified Paint drawing is required before editing.".into()),
+                },
+                ActionCommand::DrawPicture { subject, strokes } =>
+                    crate::native::documents::draw(expected_window, subject, strokes, allow_continue_paint, guard, speed_mode, overlay).map(|(m, w, t)| (m, Some(w), t)),
+                ActionCommand::LocalFile { name, select_only } =>
+                    crate::native::documents::file(expected_window, name, *select_only, guard).map(|(m,w,t)| (m,Some(w),t)),
                 ActionCommand::OpenFolder { path } => {
-                    crate::explorer_nav::open_folder_animated(path, speed_mode, overlay, guard)
+                    crate::explorer_nav::open_folder_animated(path, expected_window, speed_mode, overlay, guard)
                         .map(|(m, w, t)| (m, Some(w), t))
                 }
                 ActionCommand::FocusWindow { window_id, title } => {
-                    crate::native::focus_window(window_id.as_deref(), title.as_deref())
+                    crate::native::focus_window(guard, window_id.as_deref(), title.as_deref())
                         .map(|(m, w, t)| (m, Some(w), t))
                 }
                 ActionCommand::OpenUrl { url } => {
-                    crate::native::open_url(url).map(|(m, w, t)| (m, Some(w), t))
+                    crate::browser_nav::navigate_animated(expected_window, url, true, false, speed_mode, overlay, guard, cdp_port)
+                        .map(|(m, w, t)| (m, Some(w), t))
                 }
                 ActionCommand::NewTab => {
-                    crate::browser_nav::new_tab_animated(speed_mode, overlay, guard)
-                        .map(|(m, w, t)| (m, Some(w), t))
+                    match crate::browser_nav::new_tab_in_window(expected_window, speed_mode, overlay, guard) {
+                        Ok((m, w, t, verified)) => {
+                            return ExecResult {
+                                message: m,
+                                was_os_input: true,
+                                interrupted: false,
+                                lookup_miss: false,
+                                t4_os_accepted: Some(t),
+                                t5_verified: verified.then(Instant::now),
+                                new_window: Some(w),
+                            };
+                        }
+                        Err(e) => Err(e),
+                    }
                 }
                 ActionCommand::CloseTab => {
-                    crate::browser_nav::close_tab_animated(speed_mode, overlay, guard)
-                        .map(|(m, w, t)| (m, Some(w), t))
+                    match crate::browser_nav::close_tab_in_window(expected_window, speed_mode, overlay, guard) {
+                        Ok((m, w, t, verified)) => {
+                            return ExecResult {
+                                message: m,
+                                was_os_input: true,
+                                interrupted: false,
+                                lookup_miss: false,
+                                t4_os_accepted: Some(t),
+                                t5_verified: verified.then(Instant::now),
+                                new_window: Some(w),
+                            };
+                        }
+                        Err(e) => Err(e),
+                    }
                 }
-                ActionCommand::CloseWindow { window_id, title } => {
+                ActionCommand::CloseWindow { window_id, .. } => {
+                    let Some(win) = expected_window.filter(|w| {
+                        window_id.as_deref() == Some(w.window_id.as_str())
+                    }) else {
+                        return ExecResult::failed("Missing verified close target");
+                    };
                     crate::browser_nav::close_window_animated(
-                        window_id.as_deref(),
-                        title.as_deref(),
+                        win,
                         speed_mode,
                         overlay,
                         guard,
                     )
                 }
+                ActionCommand::OpenSearchResult { query, rank } => {
+                    match crate::browser_nav::open_search_result(expected_window, query, *rank, speed_mode, overlay, guard) {
+                        Ok(Some((m, w, t))) => Ok((m, Some(w), t)),
+                        Ok(None) => return ExecResult {
+                            lookup_miss: true,
+                            ..ExecResult::failed("No matching organic search result found. Check results before retrying.")
+                        },
+                        Err(e) => Err(e),
+                    }
+                }
                 ActionCommand::BrowserSearch { query } => {
-                    crate::browser_nav::browser_search_animated(query, speed_mode, overlay, guard)
+                    crate::browser_nav::navigate_animated(expected_window, query, false, launch_search, speed_mode, overlay, guard, cdp_port)
                         .map(|(m, w, t)| (m, Some(w), t))
                 }
                 _ => unreachable!(),
             };
             match result {
-                Ok((message, new_win, t4)) => ExecResult {
+                Ok((message, new_win, t4)) => {
+                    let mut message=message;
+                    let mut evidence=true;
+                    if let ActionCommand::BrowserSearch{query}=cmd {
+                        let url_ms=t4.elapsed().as_millis();
+                        evidence=!guard.stopped() && new_win.as_ref().is_some_and(|w|
+                            (0..3).any(|attempt| {
+                                if attempt>0 {std::thread::sleep(std::time::Duration::from_millis(100));}
+                                !guard.stopped() && crate::native::verify_window_foreground(w).is_ok()
+                                    && crate::a11y::has_result(w.hwnd,query)
+                            }) && !guard.stopped() && crate::native::verify_window_foreground(w).is_ok());
+                        message=if evidence {format!("Search URL confirmed at +{url_ms} ms, visible result link at +{} ms. Inspect before describing results.",t4.elapsed().as_millis())}
+                        else{format!("Search URL confirmed at +{url_ms} ms. Results not confirmed. Inspect before retrying.")};
+                    }
+                    ExecResult {
                     message,
                     was_os_input: true,
                     interrupted: false,
+                    lookup_miss: false,
                     t4_os_accepted: Some(t4),
-                    t5_verified: Some(Instant::now()),
+                    t5_verified: (evidence && (matches!(cmd,ActionCommand::OpenUrl{url} if crate::browser_nav::flipkart_query(url).is_some() || crate::inference::listing_url(url).is_some()) || matches!(cmd,ActionCommand::SearchWindows{..}|ActionCommand::BlenderGeneral|ActionCommand::DismissWindowsSearch|ActionCommand::DrawPicture{..}|ActionCommand::EditPicture{..}|ActionCommand::OpenApp{..}|ActionCommand::OpenFolder{..}|
+                        ActionCommand::FocusWindow{..}|ActionCommand::CloseWindow{..}|
+                        ActionCommand::BrowserSearch{..}|ActionCommand::OpenSearchResult{..}))).then(Instant::now),
                     new_window: new_win,
-                },
+                }},
                 Err(reason) => ExecResult::failed(reason),
             }
         }
-        ActionCommand::BatchActions { .. } | ActionCommand::ClickTarget { .. } => {
+        ActionCommand::BatchActions { .. }
+        | ActionCommand::ClickTarget { .. }
+        | ActionCommand::RightClickTarget { .. }
+        | ActionCommand::DoubleClickTarget { .. } => {
             ExecResult::failed("Unresolved action")
         }
-        ActionCommand::ClickElement { element_id } => {
+        ActionCommand::ClickElement { element_id, .. }
+        | ActionCommand::RightClickElement { element_id, .. }
+        | ActionCommand::DoubleClickElement { element_id, .. } => {
             ExecResult::ok_guide(format!("Element #{} must be resolved before execute", element_id))
         }
-        ActionCommand::InspectUi => ExecResult::ok_guide("UI tree inspection triggered"),
+        ActionCommand::InspectPage { .. } | ActionCommand::InspectUi => ExecResult::ok_guide("UI tree inspection triggered"),
         ActionCommand::ListWindows => ExecResult::ok_guide("Window listing triggered"),
         ActionCommand::Stop => ExecResult {
             message: "Stopped".into(),
             was_os_input: false,
             interrupted: true,
+            lookup_miss: false,
             t4_os_accepted: None,
             t5_verified: None,
             new_window: None,
@@ -601,9 +1220,9 @@ fn wait_with_takeover(duration: Duration, guard: &InputGuard) -> bool {
 pub(crate) fn current_os_cursor_pos(sw: i32, sh: i32) -> (i32, i32) {
     let mut pt = POINT::default();
     if unsafe { GetCursorPos(&mut pt) }.is_ok() {
-        (pt.x.clamp(0, (sw - 1).max(0)), pt.y.clamp(0, (sh - 1).max(0)))
+        (pt.x, pt.y)
     } else {
-        ((sw / 2).max(0), (sh / 2).max(0))
+        norm_to_screen(500., 500., sw, sh)
     }
 }
 
@@ -632,10 +1251,32 @@ pub(crate) fn glide_mouse_to(
     sw: i32,
     sh: i32,
 ) -> Result<(), ExecResult> {
+    glide_with_style(target_px, speed_mode, overlay, guard, sw, sh, AiCursorStyle::Normal)
+}
+
+pub(crate) fn glide_search_to(
+    target_px: (i32, i32),
+    speed_mode: SpeedMode,
+    overlay: &OverlayHandle,
+    guard: &InputGuard,
+    sw: i32,
+    sh: i32,
+) -> Result<(), ExecResult> {
+    glide_with_style(target_px, speed_mode, overlay, guard, sw, sh, AiCursorStyle::Search)
+}
+
+fn glide_with_style(
+    target_px: (i32, i32),
+    speed_mode: SpeedMode,
+    overlay: &OverlayHandle,
+    guard: &InputGuard,
+    sw: i32,
+    sh: i32,
+    style: AiCursorStyle,
+) -> Result<(), ExecResult> {
     let from_px = current_os_cursor_pos(sw, sh);
     let (dur, easing) = visual_glide_plan(from_px, target_px, speed_mode);
-    overlay.claim_ai_cursor_for_move(from_px);
-    overlay.set_cursor_style(AiCursorStyle::Normal);
+    overlay.claim_ai_cursor_for_move(from_px, style);
     overlay.start_cursor_flight_from(from_px, target_px, dur, easing);
     let mut switched_hand = false;
     let start = Instant::now();
@@ -679,7 +1320,76 @@ pub(crate) fn glide_mouse_to(
     Ok(())
 }
 
+pub(crate) fn drag_path(win:&WindowIdentity,points:&[(i32,i32)],guard:&InputGuard,
+    speed:SpeedMode,overlay:&OverlayHandle,sw:i32,sh:i32,
+    targets:Option<(&crate::protocol::UiElement,&crate::protocol::UiElement)>)->Result<Instant,String>{
+    use windows::Win32::{Foundation::{HWND,RECT},UI::WindowsAndMessaging::GetWindowRect};
+    let bounds=||->Result<_,String>{
+        let mut r=RECT::default();
+        unsafe{GetWindowRect(HWND(win.hwnd as _),&mut r)}.map_err(|_|"Lost drawing window")?;
+        Ok((r.left,r.top,r.right,r.bottom))
+    };
+    let original=bounds()?;
+    let check=|(x,y):(i32,i32)|->Result<(),String>{
+        if guard.stopped() || bounds()?!=original || !desktop_contains(x,y,sw,sh){return Err("Drag cancelled or window moved".into())}
+        crate::a11y::validate_point(win.hwnd,x,y)
+    };
+    crate::native::verify_window_foreground(win)?;
+    for &p in points {
+        check(p)?;
+    }
+    let start = *points.first().ok_or("Empty stroke")?;
+    glide_mouse_to(start, speed, overlay, guard, sw, sh).map_err(|e| e.message)?;
+    if let Some((a, b)) = targets {
+        crate::a11y::verify_target(win.hwnd, a)?;
+        crate::a11y::verify_target(win.hwnd, b)?;
+    }
+    struct Release<'a>(&'a OverlayHandle);
+    impl Drop for Release<'_> {
+        fn drop(&mut self) {
+            self.0.set_cursor_style(AiCursorStyle::Normal);
+        }
+    }
+    check(start)?;
+    crate::native::verify_window_foreground(win)?;
+    let _style = Release(overlay);
+    let held = checked_down(win.hwnd, start, guard, MOUSEEVENTF_LEFTDOWN)?;
+    let t = Instant::now();
+    overlay.set_cursor_style(AiCursorStyle::Grabbing);
+    let stride = match speed {
+        SpeedMode::Fast => 10,
+        SpeedMode::Balanced => 6,
+        SpeedMode::Deliberate => 4,
+    };
+    let mut prev = start;
+    for pair in points.windows(2) {
+        let ((x, y), (u, v)) = (pair[0], pair[1]);
+        let n = ((u - x).abs().max((v - y).abs()) + stride - 1) / stride;
+        for i in 1..=n {
+            let p = (x + (u - x) * i / n, y + (v - y) * i / n);
+            check(p)?;
+            let pos=current_os_cursor_pos(sw,sh);
+            if (pos.0-prev.0).abs()>3 || (pos.1-prev.1).abs()>3 {return Err("Physical pointer moved during drag".into())}
+            if !move_mouse_abs(p.0,p.1,sw,sh){return Err("Windows rejected drag".into())}
+            overlay.start_cursor_flight_from(prev,p,Duration::ZERO,CursorEasing::Smoothstep);
+            prev=p;
+            thread::sleep(Duration::from_millis(8));
+        }
+    }
+    check(prev)?;
+    if let Some((_,end))=targets { crate::a11y::verify_at(win.hwnd,end,Some(prev))?; check(prev)?; }
+    held.finish()?;
+    Ok(t)
+}
+
+fn desktop_contains(x: i32, y: i32, w: i32, h: i32) -> bool {
+    let (ox, oy, width, height) = crate::protocol::desktop_geometry();
+    (width, height) == (w, h) && (ox..ox + w).contains(&x) && (oy..oy + h).contains(&y)
+}
 pub(crate) fn move_mouse_abs(px: i32, py: i32, sw: i32, sh: i32) -> bool {
+    if !desktop_contains(px,py,sw,sh){return false}
+    let (ox,oy)=crate::protocol::desktop_origin();
+    let (px,py)=(px-ox,py-oy);
     let abs_x = ((px as f64 / (sw - 1).max(1) as f64) * 65535.0).round() as i32;
     let abs_y = ((py as f64 / (sh - 1).max(1) as f64) * 65535.0).round() as i32;
     let input = INPUT {
@@ -689,7 +1399,9 @@ pub(crate) fn move_mouse_abs(px: i32, py: i32, sw: i32, sh: i32) -> bool {
                 dx: abs_x,
                 dy: abs_y,
                 mouseData: 0,
-                dwFlags: MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE,
+                dwFlags: MOUSEEVENTF_MOVE
+                    | MOUSEEVENTF_ABSOLUTE
+                    | windows::Win32::UI::Input::KeyboardAndMouse::MOUSEEVENTF_VIRTUALDESK,
                 time: 0,
                 dwExtraInfo: synthetic_mouse_tag(),
             },
@@ -698,7 +1410,66 @@ pub(crate) fn move_mouse_abs(px: i32, py: i32, sw: i32, sh: i32) -> bool {
     unsafe { SendInput(&[input], std::mem::size_of::<INPUT>() as i32) == 1 }
 }
 
-pub(crate) fn send_mouse_flags(flags: windows::Win32::UI::Input::KeyboardAndMouse::MOUSE_EVENT_FLAGS) -> bool {
+#[must_use]
+pub(crate) struct MouseRelease(Option<windows::Win32::UI::Input::KeyboardAndMouse::MOUSE_EVENT_FLAGS>);
+impl MouseRelease {
+    pub(crate) fn finish(mut self) -> Result<(), String> {
+        if self.0.is_some_and(send_mouse_flags) {
+            self.0 = None;
+            Ok(())
+        } else {
+            // Drop retries a rejected release. Do not continue the gesture.
+            Err("Windows rejected mouse up".into())
+        }
+    }
+}
+impl Drop for MouseRelease {
+    fn drop(&mut self) {
+        if let Some(flags) = self.0 {
+            for _ in 0..3 {
+                if send_mouse_flags(flags) {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(8));
+            }
+        }
+    }
+}
+
+pub(crate) fn checked_down(
+    expected: isize,
+    point: (i32, i32),
+    guard: &InputGuard,
+    flags: windows::Win32::UI::Input::KeyboardAndMouse::MOUSE_EVENT_FLAGS,
+) -> Result<MouseRelease, String> {
+    if guard.stopped() {
+        return Err("Cancelled before mouse down".into());
+    }
+    let mut pos = POINT::default();
+    unsafe { GetCursorPos(&mut pos) }.map_err(|_| "Cursor unavailable")?;
+    if (pos.x - point.0).abs() > 1 || (pos.y - point.1).abs() > 1 {
+        return Err("Pointer moved before mouse down".into());
+    }
+    let click = crate::brain::prepare_click(expected, (pos.x, pos.y), flags == MOUSEEVENTF_RIGHTDOWN)?;
+    crate::brain::validate_click(expected, (pos.x, pos.y))?;
+    if guard.stopped() {
+        return Err("Cancelled before mouse down".into());
+    }
+    if !send_mouse_flags(flags) {
+        return Err("Windows rejected mouse down".into());
+    }
+    let release = MouseRelease(Some(if flags == MOUSEEVENTF_RIGHTDOWN {
+        MOUSEEVENTF_RIGHTUP
+    } else {
+        MOUSEEVENTF_LEFTUP
+    }));
+    crate::brain::sent(click, (pos.x, pos.y));
+    Ok(release)
+}
+
+pub(crate) fn send_mouse_flags(
+    flags: windows::Win32::UI::Input::KeyboardAndMouse::MOUSE_EVENT_FLAGS,
+) -> bool {
     let input = INPUT {
         r#type: INPUT_MOUSE,
         Anonymous: INPUT_0 {
@@ -766,11 +1537,26 @@ pub(crate) fn send_text_events(events: &[INPUT]) -> bool {
 }
 
 pub(crate) fn send_vk(vk: VIRTUAL_KEY, key_up: bool) -> bool {
-    let flags = if key_up {
+    let mut flags = if key_up {
         KEYEVENTF_KEYUP
     } else {
         Default::default()
     };
+    if matches!(
+        vk,
+        VK_DELETE
+            | VK_HOME
+            | VK_END
+            | VK_LEFT
+            | VK_RIGHT
+            | VK_UP
+            | VK_DOWN
+            | VK_NEXT
+            | VK_PRIOR
+            | VK_LWIN
+    ) {
+        flags |= windows::Win32::UI::Input::KeyboardAndMouse::KEYEVENTF_EXTENDEDKEY;
+    }
     let input = INPUT {
         r#type: INPUT_KEYBOARD,
         Anonymous: INPUT_0 {
@@ -786,13 +1572,142 @@ pub(crate) fn send_vk(vk: VIRTUAL_KEY, key_up: bool) -> bool {
     unsafe { SendInput(&[input], std::mem::size_of::<INPUT>() as i32) == 1 }
 }
 
+#[link(name = "user32")]
+extern "system" {
+    fn GetClipboardSequenceNumber() -> u32;
+}
+
+fn clipboard_sequence_number() -> u32 {
+    unsafe { GetClipboardSequenceNumber() }
+}
+
+fn clipboard_hotkey_verb(keys: &[String]) -> Option<&'static str> {
+    let norm: Vec<String> = keys
+        .iter()
+        .map(|k| k.trim().to_ascii_lowercase())
+        .collect();
+    let is_ctrl = norm.iter().any(|k| k == "ctrl" || k == "control");
+    let is_alt = norm.iter().any(|k| k == "alt" || k == "menu");
+    let is_shift = norm.iter().any(|k| k == "shift");
+    if is_ctrl && !is_alt && !is_shift && norm.len() == 2 {
+        if norm.iter().any(|k| k == "c") {
+            return Some("Copied");
+        }
+        if norm.iter().any(|k| k == "x") {
+            return Some("Cut");
+        }
+    }
+    None
+}
+
+fn scroll_wheel_notches(delta_y: i32) -> (i32, usize) {
+    if delta_y == 0 {
+        return (-120, 1);
+    }
+    let sign = if delta_y < 0 { -1 } else { 1 };
+    let abs = delta_y.saturating_abs();
+    let notches = if abs <= 24 {
+        abs.clamp(1, 24) as usize
+    } else {
+        (abs / 120).clamp(1, 24) as usize
+    };
+    (sign * 120, notches)
+}
+
+fn drag_cross_window(
+    source_win: &WindowIdentity,
+    approved_dest_hwnd: isize,
+    start: (i32, i32),
+    end: (i32, i32),
+    guard: &InputGuard,
+    speed: SpeedMode,
+    overlay: &OverlayHandle,
+    sw: i32,
+    sh: i32,
+) -> Result<Instant, String> {
+    if guard.stopped()
+        || !desktop_contains(start.0, start.1, sw, sh)
+        || !desktop_contains(end.0, end.1, sw, sh)
+    {
+        return Err("Drag endpoints are outside visible desktop bounds".into());
+    }
+    crate::native::verify_window_foreground(source_win)?;
+    crate::a11y::validate_point(source_win.hwnd, start.0, start.1)?;
+    if crate::a11y::visible_root_window_at(end.0, end.1) != Some(approved_dest_hwnd) {
+        return Err("Drag destination window changed before drag".into());
+    }
+    glide_mouse_to(start, speed, overlay, guard, sw, sh).map_err(|e| e.message)?;
+    if guard.stopped() {
+        return Err("Drag cancelled".into());
+    }
+    crate::native::verify_window_foreground(source_win)?;
+    crate::a11y::validate_point(source_win.hwnd, start.0, start.1)?;
+    if crate::a11y::visible_root_window_at(end.0, end.1) != Some(approved_dest_hwnd) {
+        return Err("Drag destination window changed before mouse-down".into());
+    }
+    if !move_mouse_abs(start.0, start.1, sw, sh) {
+        return Err("Windows rejected drag start".into());
+    }
+    overlay.set_cursor_style(AiCursorStyle::Grabbing);
+    struct ResetStyle<'a>(&'a OverlayHandle);
+    impl Drop for ResetStyle<'_> {
+        fn drop(&mut self) {
+            self.0.set_cursor_style(AiCursorStyle::Normal);
+        }
+    }
+    let _reset = ResetStyle(overlay);
+    let release = checked_down(source_win.hwnd, start, guard, MOUSEEVENTF_LEFTDOWN)?;
+    let accepted = Instant::now();
+    let dist = ((end.0 - start.0) as f64).hypot((end.1 - start.1) as f64);
+    let steps = ((dist / 16.0).ceil() as usize).clamp(12, 48);
+    let step_delay = match speed {
+        SpeedMode::Deliberate => 14,
+        SpeedMode::Balanced => 10,
+        SpeedMode::Fast => 6,
+    };
+    let mut prev = start;
+    for step in 1..=steps {
+        if guard.stopped() {
+            let _ = release.finish();
+            return Err("Drag cancelled".into());
+        }
+        let pos = current_os_cursor_pos(sw, sh);
+        if (pos.0 - prev.0).abs() > 3 || (pos.1 - prev.1).abs() > 3 {
+            let _ = release.finish();
+            return Err("Physical pointer moved during drag".into());
+        }
+        let t = step as f64 / steps as f64;
+        let x = (start.0 as f64 + (end.0 - start.0) as f64 * t).round() as i32;
+        let y = (start.1 as f64 + (end.1 - start.1) as f64 * t).round() as i32;
+        if !move_mouse_abs(x, y, sw, sh) {
+            let _ = release.finish();
+            return Err("Windows rejected drag move".into());
+        }
+        overlay.start_cursor_flight_from(prev, (x, y), Duration::ZERO, CursorEasing::Smoothstep);
+        prev = (x, y);
+        thread::sleep(Duration::from_millis(step_delay));
+    }
+    if guard.stopped() {
+        let _ = release.finish();
+        return Err("Drag cancelled".into());
+    }
+    if crate::a11y::visible_root_window_at(end.0, end.1) != Some(approved_dest_hwnd) {
+        let _ = release.finish();
+        return Err("Drag destination window changed before release".into());
+    }
+    thread::sleep(Duration::from_millis(45));
+    release.finish().map_err(|_| "Windows rejected drag release".to_string())?;
+    overlay.trigger_click_fx(end);
+    Ok(accepted)
+}
+
 fn parse_vk(key: &str) -> Option<VIRTUAL_KEY> {
     let k = key.trim().to_ascii_lowercase();
     let vk = match k.as_str() {
         "ctrl" | "control" => VK_CONTROL,
         "alt" | "menu" => VK_MENU,
         "shift" => VK_SHIFT,
-        "win" | "super" | "meta" | "cmd" => VK_LWIN,
+        "win" | "windows" | "super" | "meta" | "cmd" => VK_LWIN,
         "enter" | "return" => VK_RETURN,
         "esc" | "escape" => VK_ESCAPE,
         "tab" => VK_TAB,
@@ -845,5 +1760,26 @@ mod tests {
         let resumed = InputGuard::default();
         assert!(waiting.join().unwrap());
         assert!(!wait_with_takeover(Duration::ZERO, &resumed));
+    }
+
+    #[test]
+    fn parse_vk_accepts_windows_and_super_aliases() {
+        assert_eq!(parse_vk("windows"), Some(VK_LWIN));
+        assert_eq!(parse_vk("Windows"), Some(VK_LWIN));
+        assert_eq!(parse_vk("super"), Some(VK_LWIN));
+        assert_eq!(parse_vk("win"), Some(VK_LWIN));
+        assert_eq!(parse_vk("r"), Some(VIRTUAL_KEY(b'R' as u16)));
+    }
+
+    #[test]
+    fn scroll_notches_and_clipboard_hotkey_detection() {
+        assert_eq!(scroll_wheel_notches(-5), (-120, 5));
+        assert_eq!(scroll_wheel_notches(3), (120, 3));
+        assert_eq!(scroll_wheel_notches(-600), (-120, 5));
+        assert_eq!(scroll_wheel_notches(0), (-120, 1));
+        assert_eq!(clipboard_hotkey_verb(&["ctrl".into(), "c".into()]), Some("Copied"));
+        assert_eq!(clipboard_hotkey_verb(&["Control".into(), "X".into()]), Some("Cut"));
+        assert_eq!(clipboard_hotkey_verb(&["ctrl".into(), "a".into()]), None);
+        assert_eq!(clipboard_hotkey_verb(&["ctrl".into(), "shift".into(), "c".into()]), None);
     }
 }

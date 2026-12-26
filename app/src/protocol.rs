@@ -3,16 +3,16 @@ use std::fs;
 use std::path::PathBuf;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-// === Timing, capture, and audio constants ===
+// Cursor, capture and audio defaults.
 pub const CURSOR_SPEED_DELIBERATE_PTS_PER_SEC: f64 = 2600.0;
 pub const CURSOR_SPEED_BALANCED_PTS_PER_SEC: f64 = 5200.0;
 pub const CURSOR_SPEED_MIN_PTS_PER_SEC: f64 = 1.0;
 pub const CURSOR_IMMEDIATE_CUTOFF_PTS_PER_SEC: f64 = 5200.0;
 pub const CURSOR_LOG_SCALE_PTS: f64 = 100.0;
 pub const CURSOR_LOG_REF_PTS: f64 = 600.0;
-pub const CURSOR_LOG_DENOM: f64 = 1.9459101490553132; // ln(7) = log1p(600/100)
+pub const CURSOR_LOG_DENOM: f64 = 1.9459101490553132; // ln(7) = log1p(600/100), _DAT_140acede0
 pub const CURSOR_SPRING_OMEGA: f64 = 7.0;
-pub const CURSOR_SPRING_NORM: f64 = 0.9927049442755639; // 1 - 8*exp(-7)
+pub const CURSOR_SPRING_NORM: f64 = 0.9927049442755639; // 1 - 8*exp(-7), DAT_140acede8
 
 pub const CAPTURE_DEFAULT_FPS: f32 = 60.0;
 pub const CAPTURE_MIN_FPS: f32 = 0.2;
@@ -25,7 +25,7 @@ pub const VIDEO_QUALITY_DEFAULT: f32 = 1.0;
 pub const VIDEO_QUALITY_MIN: f32 = 0.1;
 pub const VIDEO_QUALITY_MAX: f32 = 4.0;
 
-pub const AUDIO_DEFAULT_SAMPLE_RATE: u32 = 24_000;
+pub const AUDIO_DEFAULT_SAMPLE_RATE: u32 = 16_000;
 #[allow(dead_code)]
 pub const AUDIO_OPUS_PACKET_MS_DEFAULT: f32 = 10.0;
 #[allow(dead_code)]
@@ -150,7 +150,7 @@ pub enum CursorEasing {
     Smoothstep,
 }
 
-/// Computes cursor flight duration and easing curve for pointer glides..
+/// Calculate the animation duration and easing for the requested distance.
 pub fn cursor_flight_plan(
     dist_px: f64,
     dpi_scale: f64,
@@ -202,20 +202,20 @@ pub fn cursor_flight_plan(
     (Duration::from_secs_f64(secs.max(0.0)), CursorEasing::Spring)
 }
 
-/// Critically-damped spring ease-out.
+/// Critically-damped spring ease-out
 pub fn ease_spring_critically_damped(t: f64) -> f64 {
     let u = t.clamp(0.0, 1.0);
     let wt = CURSOR_SPRING_OMEGA * u;
     ((1.0 - (-wt).exp() * (1.0 + wt)) / CURSOR_SPRING_NORM).clamp(0.0, 1.0)
 }
 
-/// Cubic smoothstep ease used for drags and explicit-speed moves.
+/// Cubic smoothstep ease
 pub fn ease_smoothstep(t: f64) -> f64 {
     let u = t.clamp(0.0, 1.0);
     u * u * (3.0 - 2.0 * u)
 }
 
-/// Clamps capture frame rate to `[0.2, 1000.0]` with NaN/Inf fallback to `60.0`.
+/// Clamps capture frame rate to `[0.2, 1000.0]` with NaN/Inf fallback to `60.0`
 pub fn clamp_capture_fps(fps: f32) -> f32 {
     if !fps.is_finite() {
         CAPTURE_DEFAULT_FPS
@@ -224,7 +224,7 @@ pub fn clamp_capture_fps(fps: f32) -> f32 {
     }
 }
 
-/// Effective display-capped FPS.
+/// Effective display-capped FPS
 #[allow(dead_code)]
 pub fn effective_capture_fps(configured_fps: f32, display_hz: f32) -> f32 {
     let cfg = clamp_capture_fps(configured_fps);
@@ -236,14 +236,14 @@ pub fn effective_capture_fps(configured_fps: f32, display_hz: f32) -> f32 {
     cfg.min(CAPTURE_DEFAULT_FPS.min(hz)).floor().max(1.0)
 }
 
-/// Returns `(min_interval_secs, jitter_tolerance_secs)`.
+/// Returns `(min_interval_secs, jitter_tolerance_secs)`
 pub fn frame_send_pacing_secs(target_fps: f32, capture_fps: f32) -> (f32, f32) {
     let tf = clamp_capture_fps(target_fps);
     let cf = clamp_capture_fps(capture_fps).max(1.0);
     (1.0 / tf, 0.5 / cf)
 }
 
-/// Scales dimensions so max edge <= `max_edge.clamp(256, 8192)`, both even and <= `8192`.
+/// Scales dimensions so max edge <= `max_edge.clamp(256, 8192)`, both even and <= `8192`
 pub fn scale_to_even_max_edge(src_w: u32, src_h: u32, max_edge: u32) -> (u32, u32) {
     let sw = src_w.max(2) as f64;
     let sh = src_h.max(2) as f64;
@@ -257,7 +257,7 @@ pub fn scale_to_even_max_edge(src_w: u32, src_h: u32, max_edge: u32) -> (u32, u3
     (dw.max(2), dh.max(2))
 }
 
-/// Maps `videoQuality` multiplier (`0.1..=4.0`, default `1.0`) to a JPEG quality (`30..=95`).
+/// Maps QuickShot `videoQuality` multiplier (`0.1..=4.0`, default `1.0`) to a JPEG quality (`30..=95`).
 pub fn video_quality_to_jpeg(multiplier: f32) -> u8 {
     let m = if multiplier.is_finite() {
         multiplier.clamp(VIDEO_QUALITY_MIN, VIDEO_QUALITY_MAX)
@@ -300,6 +300,11 @@ pub enum ActionCommand {
         #[serde(default)]
         label: Option<String>,
     },
+    VisualClick {
+        x: f32,
+        y: f32,
+        label: String,
+    },
     DoubleClick {
         x: f32,
         y: f32,
@@ -323,26 +328,151 @@ pub enum ActionCommand {
         #[serde(default)]
         window_id: Option<String>,
     },
+    // Only created by the local Brain and validated Live tools, never bridge JSON.
+    #[serde(skip)]
+    ExcelClearLast,
+    #[serde(skip)]
+    ClearLastText,
+    #[serde(skip)]
+    ExcelSelectBlank,
+    #[serde(alias = "select_cell")]
+    ExcelSelectRange {
+        range: String,
+        #[serde(default)]
+        window_id: Option<String>,
+    },
+    #[serde(alias = "cut_range")]
+    ExcelCutRange {
+        range: String,
+        #[serde(default)]
+        window_id: Option<String>,
+    },
+    #[serde(alias = "clear_range")]
+    ExcelClearRange {
+        range: String,
+        #[serde(default)]
+        window_id: Option<String>,
+    },
+    #[serde(skip)]
+    ExcelStatus,
+    #[serde(skip)]
+    SelectChromeProfile { name: String },
+    FillTable {
+        #[serde(default)]
+        styled: bool,
+        #[serde(default)]
+        headers: Vec<String>,
+        #[serde(default)]
+        rows: Vec<Vec<String>>,
+        #[serde(default)]
+        start_x: Option<f32>,
+        #[serde(default)]
+        start_y: Option<f32>,
+        #[serde(default)]
+        window_id: Option<String>,
+    },
     Hotkey {
         keys: Vec<String>,
         #[serde(default)]
         window_id: Option<String>,
     },
     Scroll {
-        x: f32,
-        y: f32,
+        #[serde(default)]
+        x: Option<f32>,
+        #[serde(default)]
+        y: Option<f32>,
         delta_y: i32,
+        #[serde(default)]
+        window_id: Option<String>,
+    },
+    Zoom {
+        direction: String,
+        #[serde(default)]
+        steps: Option<u8>,
+        #[serde(default)]
+        window_id: Option<String>,
+    },
+    Drag {
+        from_x: f32,
+        from_y: f32,
+        to_x: f32,
+        to_y: f32,
+        #[serde(default)]
+        from_label: Option<String>,
+        #[serde(default)]
+        to_label: Option<String>,
+        #[serde(default)]
+        window_id: Option<String>,
     },
     ClickElement {
         element_id: usize,
+        #[serde(default)]
+        snapshot_id: Option<String>,
+    },
+    RightClickElement {
+        element_id: usize,
+        #[serde(default)]
+        snapshot_id: Option<String>,
+    },
+    DoubleClickElement {
+        element_id: usize,
+        #[serde(default)]
+        snapshot_id: Option<String>,
+    },
+    DomInspect,
+    DomClick {
+        node_id: usize,
+        #[serde(default)]
+        snapshot_id: Option<String>,
+        #[serde(default)]
+        label: Option<String>,
+    },
+    DomType {
+        node_id: usize,
+        text: String,
+        #[serde(default)]
+        snapshot_id: Option<String>,
+        #[serde(default)]
+        submit: Option<bool>,
+    },
+    DomSelect {
+        node_id: usize,
+        value: String,
+        #[serde(default)]
+        snapshot_id: Option<String>,
     },
     ClickTarget {
+        name: String,
+    },
+    RightClickTarget {
+        name: String,
+    },
+    DoubleClickTarget {
         name: String,
     },
     ListWindows,
     OpenApp {
         app: String,
     },
+    #[serde(skip)]
+    SearchWindows { app: String, launch: bool },
+    #[serde(skip)]
+    DismissWindowsSearch,
+    #[serde(skip)]
+    BlenderGeneral,
+    #[serde(skip)]
+    BlenderTask {spec:String},
+    #[serde(skip)]
+    PriceFilter {
+        min: u64, max: u64, currency: Option<String>, site: Option<String>, window_id: Option<String>,
+    },
+    #[serde(skip)]
+    LearnedClick {name:String,role:String,kind:u8},
+    DragBetween { from:String, to:String },
+    #[serde(skip)]
+    EditPicture { ids:Vec<usize>, replacement:String, window_id:Option<String> },
+    DrawPicture { #[serde(default)] subject: String, #[serde(default)] strokes: String },
+    LocalFile { name: String, #[serde(default)] select_only: bool },
     OpenFolder {
         path: String,
     },
@@ -363,11 +493,44 @@ pub enum ActionCommand {
         #[serde(default)]
         title: Option<String>,
     },
+    ManageWindow {
+        op: String,
+        #[serde(default)]
+        dx: Option<i32>,
+        #[serde(default)]
+        dy: Option<i32>,
+        #[serde(default)]
+        x: Option<i32>,
+        #[serde(default)]
+        y: Option<i32>,
+        #[serde(default)]
+        width: Option<i32>,
+        #[serde(default)]
+        height: Option<i32>,
+        #[serde(default)]
+        window_id: Option<String>,
+        #[serde(default)]
+        title: Option<String>,
+    },
+    #[serde(alias="site_search")]
     BrowserSearch {
         query: String,
     },
+    OpenSearchResult {
+        #[serde(default)]
+        query: String,
+        #[serde(default)]
+        rank: Option<usize>,
+    },
     BatchActions {
         actions: Vec<ActionCommand>,
+    },
+    GuideNote {
+        x: f32, y: f32,
+        #[serde(default)] title: String,
+        #[serde(default)] body: String,
+        #[serde(default)] path: String,
+        #[serde(default)] color: String,
     },
     GuideCircle {
         x: f32,
@@ -398,6 +561,7 @@ pub enum ActionCommand {
         label: Option<String>,
     },
     ClearOverlay,
+    InspectPage { page: u16 },
     InspectUi,
     Stop,
 }
@@ -409,6 +573,9 @@ impl ActionCommand {
                 Some(l) if !l.is_empty() => format!("Click \"{}\" at ({:.0}, {:.0})", l, x, y),
                 _ => format!("Click at ({:.0}, {:.0})", x, y),
             },
+            Self::VisualClick { x, y, label } => {
+                format!("Visual click “{}” at ({:.0}, {:.0})", label, x, y)
+            }
             Self::DoubleClick { x, y, label } => match label {
                 Some(l) if !l.is_empty() => {
                     format!("Double-click \"{}\" at ({:.0}, {:.0})", l, x, y)
@@ -427,11 +594,7 @@ impl ActionCommand {
                 press_enter,
                 window_id,
             } => {
-                let preview = if text.chars().nth(60).is_some() {
-                    format!("{}…", text.chars().take(59).collect::<String>())
-                } else {
-                    text.clone()
-                };
+                let preview = format!("{} characters", text.chars().count());
                 let suffix = match window_id.as_deref().filter(|s| !s.trim().is_empty()) {
                     Some(id) => format!(" in {id}"),
                     None => String::new(),
@@ -442,15 +605,71 @@ impl ActionCommand {
                     format!("Type \"{}\"{}", preview, suffix)
                 }
             }
+            Self::ExcelClearRange { range, .. } | Self::ExcelCutRange { range, .. } => {
+                let verb = if matches!(self, Self::ExcelCutRange { .. }) { "Cut" } else { "Clear" };
+                let cells = if range == crate::brain::excel::SELECTED_NUMBERS { "selected numbers" } else { range };
+                format!("{verb} Excel {cells}")
+            }
+            Self::ExcelClearLast => "Clear only the last verified QuickShot values in Excel".into(),
+            Self::ClearLastText => "Remove only the last verified QuickShot text".into(),
+            Self::ExcelSelectBlank => "Select a nearby blank Excel cell".into(),
+            Self::ExcelSelectRange { range, .. } => format!("Select Excel range {range}"),
+            Self::ExcelStatus => "Check Excel worksheet and last write".into(),
+            Self::SelectChromeProfile { name } => format!("Select Chrome profile {name}"),
+            Self::FillTable { headers, rows, .. } => {
+                let total = rows.len() + usize::from(!headers.is_empty());
+                format!("Fill table ({total} rows)")
+            }
             Self::Hotkey { keys, window_id } => match window_id.as_deref().filter(|s| !s.trim().is_empty()) {
                 Some(id) => format!("Hotkey {} in {}", keys.join("+"), id),
                 None => format!("Hotkey {}", keys.join("+")),
             },
-            Self::Scroll { x, y, delta_y } => {
-                format!("Scroll {} at ({:.0}, {:.0})", delta_y, x, y)
+            Self::Scroll { x, y, delta_y, .. } => match (x, y) {
+                (Some(x), Some(y)) => format!("Scroll {} at ({:.0}, {:.0})", delta_y, x, y),
+                _ => format!("Scroll {} in active window", delta_y),
+            },
+            Self::Zoom { direction, steps, .. } => {
+                let n = steps.unwrap_or(1).clamp(1, 5);
+                match direction.as_str() {
+                    "in" => format!("Zoom in ({n} step{})", if n == 1 { "" } else { "s" }),
+                    "out" => format!("Zoom out ({n} step{})", if n == 1 { "" } else { "s" }),
+                    "reset" => "Reset zoom to 100%".into(),
+                    other => format!("Zoom {other}"),
+                }
             }
+            Self::Drag {
+                from_x,
+                from_y,
+                to_x,
+                to_y,
+                from_label,
+                to_label,
+                ..
+            } => match (from_label.as_deref(), to_label.as_deref()) {
+                (Some(f), Some(t)) if !f.is_empty() && !t.is_empty() => {
+                    format!("Drag “{f}” to “{t}”")
+                }
+                (Some(f), _) if !f.is_empty() => {
+                    format!("Drag “{f}” to ({:.0}, {:.0})", to_x, to_y)
+                }
+                _ => format!(
+                    "Drag from ({:.0}, {:.0}) to ({:.0}, {:.0})",
+                    from_x, from_y, to_x, to_y
+                ),
+            },
             Self::ListWindows => "List visible windows".to_string(),
             Self::OpenApp { app } => format!("Open {app}"),
+            Self::SearchWindows { app, launch: true } => format!("Open {app} through Windows Search"),
+            Self::SearchWindows { app, launch: false } => format!("Find {app} in Windows Search and close Search"),
+            Self::DismissWindowsSearch => "Dismiss Windows Search".into(),
+            Self::BlenderTask{spec}=>if spec.starts_with('['){"Add reviewed primitive collection in Blender".into()}else{format!("Blender · {spec}")},
+            Self::BlenderGeneral => "Select General under New File in Blender".into(),
+            Self::LearnedClick {name,..}=>format!("Replay control {name}"),
+            Self::DragBetween {from,to} => format!("Drag {from} to {to}"),
+            Self::PriceFilter { min, max, .. } => format!("Filter prices from {min} to {max} in the current tab"),
+            Self::EditPicture { replacement, .. } => format!("Edit recorded Paint strokes ({replacement})"),
+            Self::DrawPicture { subject, .. } => format!("Draw {} in Paint", subject.chars().take(64).collect::<String>()),
+            Self::LocalFile { name, select_only } => format!("{} {name}", if *select_only {"Locate"} else {"Open"}),
             Self::OpenFolder { path } => format!("Open folder “{path}”"),
             Self::OpenUrl { url } => format!("Open {url}"),
             Self::NewTab => "Click New Tab button".to_string(),
@@ -464,6 +683,38 @@ impl ActionCommand {
                 (None, Some(t)) => format!("Click Close on “{t}”"),
                 (None, None) => "Click window Close button".to_string(),
             },
+            Self::ManageWindow {
+                op,
+                window_id,
+                title,
+                ..
+            } => {
+                let verb = match op.as_str() {
+                    "fit" => "Fit window to screen",
+                    "move" => "Move window",
+                    "resize" => "Resize window",
+                    "center" => "Center window",
+                    "snap_left" => "Snap window left",
+                    "snap_right" => "Snap window right",
+                    "maximize" => "Maximize window",
+                    "minimize" => "Minimize window",
+                    "restore" => "Restore window",
+                    other => other,
+                };
+                match (
+                    window_id.as_deref().filter(|s| !s.trim().is_empty()),
+                    title.as_deref().filter(|s| !s.trim().is_empty()),
+                ) {
+                    (Some(id), Some(t)) => format!("{verb}: “{t}” ({id})"),
+                    (Some(id), None) => format!("{verb} ({id})"),
+                    (None, Some(t)) => format!("{verb}: “{t}”"),
+                    (None, None) => verb.to_string(),
+                }
+            }
+            Self::OpenSearchResult { rank: Some(n), .. } => {
+                format!("Open search result #{n} in the same browser")
+            }
+            Self::OpenSearchResult { .. } => "Open the matching result in the same browser".into(),
             Self::BrowserSearch { query } => format!("Search browser for “{query}”"),
             Self::FocusWindow { window_id, title } => match (
                 window_id.as_deref().filter(|s| !s.trim().is_empty()),
@@ -475,8 +726,24 @@ impl ActionCommand {
                 (None, None) => "Focus window (unspecified)".to_string(),
             },
             Self::ClickTarget { name } => format!("Click control “{name}”"),
+            Self::RightClickTarget { name } => format!("Right-click control “{name}”"),
+            Self::DoubleClickTarget { name } => format!("Double-click control “{name}”"),
             Self::BatchActions { actions } => format!("Run {} steps", actions.len()),
-            Self::ClickElement { element_id } => format!("Click UI element #{}", element_id),
+            Self::ClickElement { element_id, .. } => format!("Click UI element #{}", element_id),
+            Self::RightClickElement { element_id, .. } => {
+                format!("Right-click UI element #{}", element_id)
+            }
+            Self::DoubleClickElement { element_id, .. } => {
+                format!("Double-click UI element #{}", element_id)
+            }
+            Self::DomInspect => "Inspect active browser DOM".to_string(),
+            Self::DomClick { node_id, label, .. } => match label.as_deref().filter(|s| !s.trim().is_empty()) {
+                Some(l) => format!("Click DOM “{l}” (#{node_id})"),
+                None => format!("Click DOM element #{node_id}"),
+            },
+            Self::DomType { node_id, .. } => format!("Type into DOM element #{node_id}"),
+            Self::DomSelect { node_id, value, .. } => format!("Select “{value}” in DOM element #{node_id}"),
+            Self::GuideNote { .. } => "Animated screen annotation".into(),
             Self::GuideCircle { x, y, label, .. } => match label {
                 Some(l) if !l.is_empty() => {
                     format!("Guide circle \"{}\" at ({:.0}, {:.0})", l, x, y)
@@ -508,6 +775,7 @@ impl ActionCommand {
                 ),
             },
             Self::ClearOverlay => "Clear screen overlay".to_string(),
+            Self::InspectPage { page } => format!("Inspect controls on page {page}"),
             Self::InspectUi => "Scan foreground UI tree".to_string(),
             Self::Stop => "Emergency Stop".to_string(),
         }
@@ -516,12 +784,15 @@ impl ActionCommand {
     pub fn is_guide_only(&self) -> bool {
         matches!(
             self,
-            Self::GuideCircle { .. }
+            Self::GuideNote { .. } | Self::GuideCircle { .. }
                 | Self::GuideBox { .. }
                 | Self::GuideArrow { .. }
                 | Self::ClearOverlay
+                | Self::InspectPage { .. }
                 | Self::InspectUi
+                | Self::DomInspect
                 | Self::ListWindows
+                | Self::ExcelStatus
                 | Self::MoveCursor { .. }
                 | Self::Stop
         )
@@ -614,6 +885,7 @@ impl TraceTimestamps {
             action: self.action.clone(),
             source: self.source.clone(),
             ok,
+            verified: ok && self.t5_verified.is_some(),
             t0_to_t1_ws_send_ms: Self::delta_ms(Some(self.t0), self.t1_ws_send),
             t1_to_t2_gemini_call_ms: Self::delta_ms(self.t1_ws_send, self.t2_gemini_call),
             t2_to_t3_dispatch_ms: Self::delta_ms(self.t2_gemini_call, self.t3_dispatch_start),
@@ -636,6 +908,7 @@ pub struct LatencyTrace {
     pub action: String,
     pub source: String,
     pub ok: bool,
+    pub verified: bool,
     pub t0_to_t1_ws_send_ms: Option<f64>,
     pub t1_to_t2_gemini_call_ms: Option<f64>,
     pub t2_to_t3_dispatch_ms: Option<f64>,
@@ -674,11 +947,25 @@ impl LatencyTrace {
         if let Some(v) = self.t6_to_t7_confirm_ms {
             parts.push(format!("confirm={v:.1}ms"));
         }
-        let status = if self.ok { "ok" } else { "err" };
-        let mut total = format!("done={:.1}ms",self.total_to_completed_ms);
-        if let Some(v)=self.total_to_verified_ms {total.push_str(&format!(" verified={v:.1}ms"));}
-        if let Some(v)=self.total_to_reply_ms {total.push_str(&format!(" sent={v:.1}ms"));}
-        if let Some(v)=self.total_with_confirm_ms {total.push_str(&format!(" output={v:.1}ms"));}
+        let status = if !self.ok {
+            "err"
+        } else if self.verified {
+            "verified"
+        } else {
+            "unverified"
+        };
+        let mut total = format!("done={:.1}ms", self.total_to_completed_ms);
+        if let Some(v) = self.total_to_verified_ms {
+            total.push_str(&format!(" verified={v:.1}ms"));
+        } else {
+            total.push_str(" verified=no");
+        }
+        if let Some(v) = self.total_to_reply_ms {
+            total.push_str(&format!(" sent={v:.1}ms"));
+        }
+        if let Some(v) = self.total_with_confirm_ms {
+            total.push_str(&format!(" output={v:.1}ms"));
+        }
         format!(
             "Latency #{} [{} · {}] {} ({})",
             self.trace_id,
@@ -756,7 +1043,12 @@ pub struct AppConfig {
     pub brain_mode: BrainMode,
     pub control_mode: ControlMode,
     pub speed_mode: SpeedMode,
+    #[serde(skip_serializing)]
     pub gemini_api_key: String,
+    #[serde(skip)]
+    save_blocked: bool,
+    #[serde(skip)]
+    pub load_warning: Option<String>,
     pub gemini_model: String,
     pub dual_model_mode: bool,
     pub push_to_talk: bool,
@@ -771,6 +1063,9 @@ pub struct AppConfig {
     pub show_screen_rim: bool,
     pub hide_hud_from_capture: bool,
     pub auto_scan_ui: bool,
+    pub cdp_enabled: bool,
+    pub cdp_port: u16,
+    pub planner_enabled: bool,
     #[serde(default)]
     pub config_version: u32,
 }
@@ -782,6 +1077,8 @@ impl Default for AppConfig {
             control_mode: ControlMode::GuideOnly,
             speed_mode: SpeedMode::Balanced,
             gemini_api_key: String::new(),
+            save_blocked: false,
+            load_warning: None,
             gemini_model: "models/gemini-live-1".to_string(),
             dual_model_mode: false,
             push_to_talk: false,
@@ -789,12 +1086,15 @@ impl Default for AppConfig {
             video_quality: VIDEO_QUALITY_DEFAULT,
             microphone_volume: MIC_VOLUME_DEFAULT,
             confirm_risky_actions: true,
-            physical_mouse_takeover: false,
+            physical_mouse_takeover: true,
             double_esc_kill_switch: true,
             show_ai_cursor: true,
             show_screen_rim: true,
             hide_hud_from_capture: false,
             auto_scan_ui: false,
+            cdp_enabled: false,
+            cdp_port: 9222,
+            planner_enabled: false,
             config_version: 2,
         }
     }
@@ -803,44 +1103,376 @@ impl Default for AppConfig {
 impl AppConfig {
     fn config_path() -> Option<PathBuf> {
         let appdata = std::env::var_os("APPDATA")?;
-        Some(PathBuf::from(appdata).join("Skydive").join("config.json"))
+        Some(PathBuf::from(appdata).join("QuickShot").join("config.json"))
+    }
+
+    pub fn parse_json_str(raw: &str) -> Result<Self, serde_json::Error> {
+        let clean = raw.strip_prefix('\u{feff}').unwrap_or(raw);
+        serde_json::from_str(clean)
     }
 
     pub fn load() -> Self {
         let Some(path) = Self::config_path() else {
             return Self::default();
         };
-        let Ok(raw) = fs::read_to_string(path) else {
-            return Self::default();
+        let raw = match fs::read_to_string(&path) {
+            Ok(s) => s,
+            Err(e) if e.kind()==std::io::ErrorKind::NotFound=>return Self::default(),
+            Err(_)=>return Self{save_blocked:true,..Default::default()},
         };
-        let mut cfg: Self = serde_json::from_str(&raw).unwrap_or_default();
+        let mut cfg: Self = match Self::parse_json_str(&raw) {
+            Ok(c) => c,
+            Err(err) => {
+                eprintln!(
+                    "[QuickShot] Warning: failed to parse {} ({err}); using safe defaults (GuideOnly)",
+                    path.display()
+                );
+                return Self {
+                    save_blocked: true,
+                    ..Default::default()
+                };
+            }
+        };
+        let legacy = !cfg.gemini_api_key.is_empty();
+        if let Ok(obj) = serde_json::from_str::<serde_json::Value>(raw.trim_start_matches('\u{feff}')) {
+            if let Some(blob) = obj.get("gemini_key_dpapi") {
+                use base64::Engine;
+                let decrypted = blob
+                    .as_str()
+                    .and_then(|b| base64::engine::general_purpose::STANDARD.decode(b).ok())
+                    .and_then(|b| crate::brain::vault::protect(b, false).ok())
+                    .and_then(|b| String::from_utf8(b).ok());
+                if let Some(key) = decrypted {
+                    cfg.gemini_api_key = key;
+                } else {
+                    cfg.save_blocked = true;
+                }
+            }
+        } else {
+            cfg.save_blocked = true;
+        }
+        let migrate = legacy || cfg.config_version < 2;
         if cfg.gemini_model.trim() == "models/gemini-2.5-flash-native-audio-preview-09-2025" {
             cfg.gemini_model = Self::default().gemini_model;
         }
         if cfg.config_version < 2 {
-            // Double-Escape is now the default handoff trigger; migrate legacy configs once.
-            cfg.physical_mouse_takeover = false;
+            // Default legacy installations to physical handoff plus Double-Escape.
+            cfg.physical_mouse_takeover = true;
             cfg.config_version = 2;
-            cfg.save();
+        }
+        if migrate && !cfg.save_blocked {
+            cfg.load_warning = cfg.save().err();
         }
         cfg
     }
 
-    pub fn save(&self) {
-        let Some(path) = Self::config_path() else {
-            return;
-        };
-        if let Some(parent) = path.parent() {
-            let _ = fs::create_dir_all(parent);
+    pub fn configuration_warning(&self) -> Option<String> {
+        if self.save_blocked {
+            Some("Settings are read-only. QuickShot could not read the configuration or decrypt the key. Restore config.json using the original Windows account.".into())
+        } else {
+            self.load_warning.clone()
         }
-        if let Ok(json) = serde_json::to_string_pretty(self) {
-            let _ = fs::write(path, json);
+    }
+
+    pub fn save(&self)->Result<(),String>{
+        if self.save_blocked {return Err("Settings are read-only. Repair config.json before saving.".into())}
+        let path=Self::config_path().ok_or("Cannot save settings. APPDATA is unavailable.")?;
+        if let Some(parent)=path.parent(){fs::create_dir_all(parent).map_err(|_|"Cannot create the settings folder.")?;}
+        let mut obj=serde_json::to_value(self).map_err(|_|"Cannot encode settings.")?;
+        if !self.gemini_api_key.is_empty(){
+            use base64::Engine;
+            let data = crate::brain::vault::protect(self.gemini_api_key.as_bytes().to_vec(), true)
+                .map_err(|_| "Windows could not encrypt the Gemini key. Settings were not saved.")?;
+            obj["gemini_key_dpapi"] =
+                serde_json::Value::String(base64::engine::general_purpose::STANDARD.encode(data));
         }
+        let json=serde_json::to_vec_pretty(&obj).map_err(|_|"Cannot encode settings.")?;
+        let tmp=path.with_extension(format!("{}.tmp",std::process::id()));
+        fs::write(&tmp,json).and_then(|_|fs::rename(&tmp,&path))
+            .map_err(|_|"Could not save config.json. Check folder permissions and disk space.".to_string())
+    }
+}
+
+pub(crate) fn polite_request(raw: &str) -> String {
+    let text = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut request = text.trim_end_matches(['.', '!', '?']);
+    if request.to_ascii_lowercase().ends_with(" please") {
+        request = request[..request.len() - 7].trim_end_matches(',');
+    }
+    for _ in 0..2 {
+        let lower=request.to_ascii_lowercase();
+        let Some(prefix)=["please, ","please ","can you ","could you ","would you "].iter().find(|p|lower.starts_with(**p)) else{break};
+        request=&request[prefix.len()..];
+    }
+    request.to_owned()
+}
+
+pub(crate) fn paint_edit_requested(raw:&str)->bool {
+    let text=polite_request(raw).to_ascii_lowercase();
+    let words=text.split(|c:char|!c.is_alphabetic()).filter(|w|!w.is_empty()).collect::<Vec<_>>();
+    !raw.trim().ends_with('?') && !words.iter().any(|w| matches!(*w,"no"|"not"|"never"|"dont"|"don"|"cancel"|"stop"|"why"|"how"))
+        && matches!(words.into_iter().find(|w|*w!="now"),Some("erase"|"replace"|"remove"|"redraw"|"correct"|"change"|"fix"|"make"))
+}
+
+fn wheel_change(req:&str)->Option<ActionCommand>{
+    let s=req.split(|c:char| !c.is_alphabetic()).filter(|w|!w.is_empty()).collect::<Vec<_>>().join(" ");
+    let words=s.split_whitespace().collect::<Vec<_>>();
+    let wheels=words.iter().any(|w|matches!(*w,"wheels"|"tires"|"tyres"));
+    if !wheels || words.iter().any(|w|matches!(*w,"one"|"left"|"right"|"rear"|"front"|"except"|"without"|"only")) {return None;}
+    let round=words.iter().any(|w|matches!(*w,"round"|"circular"|"circle"|"circles"));
+    // A description of the mistake may precede an affirmative correction.
+    let correction=words.first().is_some_and(|w|matches!(*w,"tires"|"tyres"|"wheels"))
+        && words.get(1..3)==Some(&["are","not"][..])
+        && words.iter().filter(|w|**w=="not").count()==1
+        && words.iter().position(|w|matches!(*w,"make"|"change"|"redraw"|"replace"))
+            .is_some_and(|i| words[i..].iter().any(|w|matches!(*w,"round"|"circle"|"circles"|"circular")));
+    let erase=s.starts_with("erase ") || s.starts_with("remove ");
+    if !(correction || paint_edit_requested(&s) && (round || erase)){return None;}
+    if erase && !round && words.iter().any(|w|matches!(*w,"and"|"redraw"|"make"|"replace")) {return None;}
+    if !words.iter().all(|w|matches!(*w,"the"|"a"|"an"|"for"|"me"|"it"|"my"|"car"|"tires"|"tyres"|"wheels"|"both"|"with"|"and"|"to"|"as"|"into"|"round"|"circular"|"circle"|"circles"|"make"|"them"|"erase"|"remove"|"replace"|"draw"|"redraw"|"change"|"fix"|"correct"|"now"|"rectangle"|"rectangular"|"are"|"not")){return None;}
+    Some(ActionCommand::EditPicture{ids:Vec::new(),replacement:if round {"circle"}else{"erase"}.into(),window_id:None})
+}
+
+fn paint_subject(request: &str) -> Option<String> {
+    let request = request.strip_prefix("now ").unwrap_or(request);
+    let shape = ["draw ", "add ", "put ", "insert "].iter().find_map(|p| request.strip_prefix(p))?;
+    let shape = shape.strip_prefix("me ").unwrap_or(shape);
+    let shape = shape.strip_suffix(" for me").unwrap_or(shape);
+    let shape = ["a ", "an ", "the "].iter().find_map(|p| shape.strip_prefix(p)).unwrap_or(shape);
+    if matches!(shape,"rectangle"|"circle"|"car") { return Some(shape.into()); }
+    let inner = [" inside it", " inside this", " inside that", " inside the rectangle",
+        " inside this rectangle", " in the rectangle", " within it", " inside", " within the rectangle"]
+        .iter().find_map(|p| shape.strip_suffix(p));
+    let direction = match inner.unwrap_or(shape) {
+        "arrow" | "right arrow" | "arrow pointing right" => "right",
+        "left arrow" | "arrow pointing left" => "left",
+        "up arrow" | "arrow pointing up" => "up",
+        "down arrow" | "arrow pointing down" => "down",
+        _ => return None,
+    };
+    Some(format!("{direction} arrow{}", if inner.is_some() { " inside" } else { "" }))
+}
+
+pub(crate) fn price_request(text: &str) -> Option<Result<ActionCommand, String>> {
+    let req = polite_request(text).to_ascii_lowercase();
+    let range = crate::price_intent::parse(&req)?;
+    if text.len() > 256 || text.chars().any(char::is_control) || text.trim().ends_with('?') {
+        return Some(Err("Give a short price range for the current tab.".into()));
+    }
+    Some(range.map(|(min, max)| ActionCommand::PriceFilter {
+        min, max, currency: crate::price_intent::currency(&req).map(str::to_string),
+        site: ["flipkart", "amazon", "myntra", "meesho", "ajio", "ebay", "walmart"]
+            .into_iter().find(|name| req.split(|c:char| !c.is_ascii_alphanumeric()).any(|w| w == *name))
+            .map(str::to_string),
+        window_id: None,
+    }))
+}
+
+#[cfg(test)]
+#[test]
+fn price_filters_are_local_and_do_not_use_model_limits() {
+    let request = "Please apply the price filter between ₹1,000 and ₹2,000 on Flipkart.";
+    let cmd = price_request(request).unwrap().unwrap();
+    assert_eq!(Some(cmd.clone()), desktop_request(request, Some("chrome.exe")));
+    assert!(matches!(cmd, ActionCommand::PriceFilter {min:1000, max:2000, currency:Some(ref c),
+        site:Some(ref s), window_id:None} if c=="INR" && s=="flipkart"));
+    assert!(price_request("Apply filter for price in between").unwrap().is_err());
+    assert!(price_request("Search for shoes on Flipkart").is_none());
+    assert!(serde_json::from_str::<ActionCommand>(r#"{"action":"price_filter","min":1,"max":5}"#).is_err());
+}
+
+#[cfg(test)]
+#[test]
+fn paint_followups_use_verified_geometry() {
+    for request in ["Tires are not rectangle. Make a circle. Tires.", "Erase the tires. And make a circle.", "Make both wheels round"]{
+        assert!(matches!(desktop_request(request,Some("mspaint.exe")),
+            Some(ActionCommand::EditPicture{ids,replacement,..}) if ids.is_empty() && replacement=="circle"));
+    }
+    for request in ["Do not erase tires","Make only the left wheel round","Why can't you erase the tires?","Erase the tires and replace the car"]{
+        assert!(desktop_request(request,Some("mspaint.exe")).is_none());
+    }
+    for (request, expected) in [("Now draw me a rectangle.", "rectangle"),
+        ("Add a arrow inside it.", "right arrow inside"),
+        ("Add an arrow pointing up inside the rectangle.", "up arrow inside")] {
+        assert!(matches!(desktop_request(request, Some("mspaint.exe")),
+            Some(ActionCommand::DrawPicture{subject, strokes}) if subject == expected && strokes.is_empty()));
+    }
+    assert!(desktop_request("Don't add an arrow inside it", Some("mspaint.exe")).is_none());
+    assert!(desktop_request("Add an arrow inside it", Some("chrome.exe")).is_none());
+}
+
+// Exact desktop requests shared by the typed router and completed Live turns.
+// Do not infer actions from a question, incomplete sentence or app mention.
+pub(crate) fn local_ink(text:&str)->Option<ActionCommand>{
+    if !overlay_request(text){return None}
+    let low=text.to_lowercase();
+    let words:Vec<_>=low.split(|c:char|!c.is_alphanumeric()).filter(|s|!s.is_empty()).collect();
+    if words.iter().any(|s|matches!(*s,"not"|"never"|"don"|"stop"|"cancel"|"erase"|"remove"|"clear"|"delete"|"without"|"instead"|"autocad"|"paint"|"blender")){return None}
+    let note=|title:String,path:String,x,y|ActionCommand::GuideNote{x,y,title,body:String::new(),path,color:if words.contains(&"yellow"){"yellow"}else if words.contains(&"white"){"white"}else{"cyan"}.into()};
+    if words.iter().any(|s|matches!(*s,"draw"|"add"|"show"|"make"|"create"|"sketch"|"put")){
+        let mut names=words.iter().filter_map(|s|match *s{
+            "rectangle"|"box"=>Some("rect"),"tick"|"checkmark"=>Some("check"),
+            "arrow" if words.contains(&"double")=>Some("double-arrow"),
+            n @ ("circle"|"square"|"rect"|"star"|"cross"|"underline"|"swirl"|"triangle"|"heart"|"arrow"|"bubble"|"check")=>Some(n),_=>None});
+        let shape=names.next()?;
+        if names.next().is_some() || words.iter().any(|s|matches!(*s,"around"|"over"|"pointing"|"beside"|"button"|"icon"|"note"|"notes"|"text"|"about"|"radius"|"diameter"|"and")){return None}
+        return Some(note(String::new(),format!("shape:{shape}"),if words.contains(&"left"){230.}else if words.contains(&"right"){770.}else{500.},if words.contains(&"top"){230.}else if words.contains(&"bottom"){770.}else{500.}))
+    }
+    let expr=low.replace(" plus "," + ").replace(" minus "," - ").replace(" times "," * ");
+    let expr=expr.trim_matches(|c:char|matches!(c,'?'|'.'|' '));
+    let expr=expr.strip_prefix("what is ").unwrap_or(expr);
+    let expr=expr.strip_suffix(" on screen").or_else(||expr.strip_suffix(" on the screen"))?.trim();
+    let i=expr.find(['+','-','*'])?;
+    let a=expr[..i].trim().parse::<i32>().ok()?;
+    let b=expr[i+1..].trim().parse::<i32>().ok()?;
+    let op=expr.as_bytes()[i] as char;
+    let result=match op{'+' =>a.checked_add(b),'-'=>a.checked_sub(b),_=>a.checked_mul(b)}?;
+    Some(note(format!("{a} {op} {b} = {result}"),String::new(),380.,380.))
+}
+#[test]
+fn explicit_ink_routes(){
+    for q in ["Draw circle on the screen.","Draw square on the screen.","What is 2 + 2 on screen?","Create a circle on the screen."]{assert!(local_ink(q).is_some(),"{q}")}
+    for q in ["Create circle in AutoCAD.","Draw a line on AutoCAD.","Don't draw a circle on the screen","Draw a circle around the button on screen"]{assert!(local_ink(q).is_none())}
+}
+pub(crate) fn overlay_request(text:&str)->bool {
+    let lower=text.to_ascii_lowercase();
+    let words:Vec<_>=lower.split(|c:char|!c.is_alphanumeric()).filter(|s|!s.is_empty()).collect();
+    if words.iter().any(|s|matches!(*s,"screenshot"|"screenshots"|"photo"|"image"|"document"|"canvas")) && !words.contains(&"overlay") {return false;}
+    if lower.contains(" on screen") && (lower.starts_with("what is ")||lower.contains(" + ")){return true;}
+    if words.first()==Some(&"annotate"){return true;}
+    let has_verb = words.iter().any(|w|matches!(*w,"write"|"draw"|"sketch"|"annotate"|"mark"|"label"|"underline"|"circle"|"highlight"|"box"|"arrow"));
+    let has_surface = words.iter().any(|w|matches!(*w,"screen"|"desktop"|"monitor"|"overlay"));
+    if has_verb && has_surface {
+        return true;
+    }
+    const EXPLICIT_PHRASES: [&str; 9] = [
+        "on this screen",
+        "on my screen",
+        "on the screen",
+        "on my desktop",
+        "on the desktop",
+        "on this desktop",
+        "over this button",
+        "over the button",
+        "second screen",
+    ];
+    let spaced = words.join(" ");
+    EXPLICIT_PHRASES.iter().any(|p| spaced.contains(p))
+}
+
+pub(crate) fn desktop_request(text: &str, process: Option<&str>) -> Option<ActionCommand> {
+    use ActionCommand as A;
+    if overlay_request(text) { return None; }
+    if text.len() > 180 || text.chars().any(char::is_control) || text.trim().ends_with('?') {return None;}
+    let req = polite_request(text).to_ascii_lowercase();
+    if process.is_some_and(|p| p.eq_ignore_ascii_case("mspaint.exe")) {
+        if let Some(edit)=wheel_change(&req){return Some(edit);}
+        if paint_edit_requested(&req){
+            let t=req.trim_start_matches("now ");
+            let pair=t.strip_prefix("make ").and_then(|s|s.strip_suffix(" bigger").map(|n|(n,"grow")).or_else(||s.strip_suffix(" smaller").map(|n|(n,"shrink"))))
+                .or_else(||t.strip_prefix("erase ").map(|n|(n,"erase")));
+            if let Some((name,op))=pair{
+                let n=name.trim_start_matches("the ");
+                if !n.is_empty()&&n.len()<=24&&n.bytes().all(|c|c.is_ascii_alphanumeric()||c==b' '||c==b'-'){
+                    return Some(A::EditPicture{ids:vec![],replacement:format!("{op}:{n}"),window_id:None})
+                }
+            }
+        }
+        if let Some(subject) = paint_subject(&req) {
+            return Some(A::DrawPicture { subject, strokes: String::new() });
+        }
+    }
+    if let Some(price) = price_request(text) { return price.ok(); }
+    if process.is_some_and(crate::native::is_browser_process) && !crate::inference::looks_multi_step(text) {
+        if let Some(c)=crate::browser_nav::site::request(text){return Some(c)}
+    }
+    let blender = process.is_some_and(|p|p.eq_ignore_ascii_case("blender.exe"));
+    if blender {if let Some(cmd)=crate::creative::blender_cmd(&req){return Some(cmd)}}
+    match req.as_str() {
+        "close the search bar" | "close search bar" | "dismiss windows search" |
+        "close windows search" | "close the windows search bar" => return Some(A::DismissWindowsSearch),
+        "focus blender" | "focus to blender" | "focus on blender" | "change the focus to blender" |
+        "select the focus to blender" | "switch to blender" =>
+            return Some(A::FocusWindow { window_id:None, title:Some("Blender".into()) }),
+        "in blender, select general" | "in blender select general" | "select general in blender" |
+        "in blender, select new file general" | "select general under new file in blender" =>
+            return Some(A::BlenderGeneral),
+        "select general" | "click general" | "now select general" | "now click general" |
+        "in new file, select general" | "in new file select general" | "select general under new file"
+            if blender => return Some(A::BlenderGeneral),
+        _ => {}
+    }
+    let search_open = ["search and open ", "search for and open ", "go to search and open ",
+        "go to windows search and open ", "use windows search to open ", "open from windows search "]
+        .iter().find_map(|p|req.strip_prefix(p))
+        .or_else(|| {
+            ["search windows for ", "search for ", "search "].iter()
+                .find_map(|p| req.strip_prefix(p)?.strip_suffix(" and open it"))
+        })
+        .or_else(|| {
+            let target = req.strip_prefix("open ")?;
+            [" through windows search", " via windows search", " using windows search", " from windows search",
+             " from the search bar", " using the search bar", " through the search bar"]
+                .iter().find_map(|s|target.strip_suffix(s))
+        });
+    if let Some(app) = search_open {
+        let app = app.strip_prefix("the ").unwrap_or(app);
+        // The spoken name must independently map to a known process. A tool
+        // suggestion cannot add a launch to a search-only request.
+        crate::native::known_app_process_hint(app)?;
+        return Some(A::SearchWindows { app: app.to_string(), launch: true });
+    }
+    let open = ["open ","launch ","start "].iter().find_map(|p|req.strip_prefix(p));
+    let search = ["go to search and search for ","go to search and search ","search windows for ",
+        "search for ","search "].iter().find_map(|p|req.strip_prefix(p));
+    let raw = open.or(search)?;
+    let name = raw.strip_prefix("the ").unwrap_or(raw);
+    let app = match name {
+        "paint" | "ms paint" | "mspaint" | "microsoft paint" | "paint app" => "Paint",
+        "edge" | "microsoft edge" | "ms edge" | "microsoft edge browser" | "edge browser" => "Microsoft Edge",
+        "blender" => "Blender",
+        _ => return None,
+    };
+    Some(if open.is_some() { A::OpenApp{app:app.into()} } else { A::SearchWindows{app:app.into(),launch:false} })
+}
+
+pub(crate) fn stop_intent(text:&str)->Option<&'static str>{
+    match polite_request(text).to_ascii_lowercase().as_str(){
+        "stop listening"|"mute microphone"|"mute the microphone"|"mute my microphone"|"mute the mic"|"mute mic"|"mute my mic"|"stop the microphone"=>Some("stop_listening"),
+        "stop"|"stop control"|"end control"|"stop session"|"stop the session"|"end the session"|"end session"|"stop desktop control"|"end desktop control"|"stop controlling my computer"=>Some("end_control"),
+        _=>None
     }
 }
 
 /// Maps normalized 0..=1000 coordinates to logical/physical screen pixel coordinates.
-pub fn norm_to_screen(x: f32, y: f32, screen_w: i32, screen_h: i32) -> (i32, i32) {
+pub(crate) fn desktop_origin() -> (i32, i32) {
+    use windows::Win32::UI::WindowsAndMessaging::*;
+    unsafe {
+        (
+            GetSystemMetrics(SM_XVIRTUALSCREEN),
+            GetSystemMetrics(SM_YVIRTUALSCREEN),
+        )
+    }
+}
+pub(crate) fn desktop_geometry() -> (i32, i32, i32, i32) {
+    use windows::Win32::UI::WindowsAndMessaging::*;
+    let (x, y) = desktop_origin();
+    unsafe {
+        (
+            x,
+            y,
+            GetSystemMetrics(SM_CXVIRTUALSCREEN).max(1),
+            GetSystemMetrics(SM_CYVIRTUALSCREEN).max(1),
+        )
+    }
+}
+pub fn norm_to_screen(x: f32, y: f32, w: i32, h: i32) -> (i32, i32) {
+    let (ox, oy) = desktop_origin();
+    let (x, y) = normalized_offset(x, y, w, h);
+    (x + ox, y + oy)
+}
+
+fn normalized_offset(x: f32, y: f32, screen_w: i32, screen_h: i32) -> (i32, i32) {
     let w = screen_w.max(1) as f32;
     let h = screen_h.max(1) as f32;
     let nx = x.clamp(0.0, 1000.0) / 1000.0;
@@ -850,8 +1482,8 @@ pub fn norm_to_screen(x: f32, y: f32, screen_w: i32, screen_h: i32) -> (i32, i32
     (px, py)
 }
 
-/// Parses raw JSON, `[SKYDIVE:{...}]` inline tags inside prose, or shorthand text commands.
-pub fn parse_skydive_commands(text: &str) -> Vec<ActionCommand> {
+/// Parses raw JSON, `[QUICKSHOT:{...}]` inline tags inside prose, or shorthand text commands.
+pub fn parse_quickshot_commands(text: &str) -> Vec<ActionCommand> {
     let trimmed = text.trim();
     if trimmed.is_empty() {
         return Vec::new();
@@ -865,17 +1497,17 @@ pub fn parse_skydive_commands(text: &str) -> Vec<ActionCommand> {
     }
 
     // 2. Direct JSON array
-    if trimmed.starts_with('[') && !trimmed.starts_with("[SKYDIVE:") {
+    if trimmed.starts_with('[') && !trimmed.starts_with("[QUICKSHOT:") {
         if let Ok(cmds) = serde_json::from_str::<Vec<ActionCommand>>(trimmed) {
             return cmds;
         }
     }
 
-    // 3. Inline [SKYDIVE:{...}] tags inside Gemini prose
+    // 3. Inline [QUICKSHOT:{...}] tags inside Gemini prose
     let mut found = Vec::new();
     let mut rest = trimmed;
-    while let Some(start) = rest.find("[SKYDIVE:") {
-        let after_tag = &rest[start + "[SKYDIVE:".len()..];
+    while let Some(start) = rest.find("[QUICKSHOT:") {
+        let after_tag = &rest[start + "[QUICKSHOT:".len()..];
         let after_ws = after_tag.trim_start();
         if after_ws.starts_with('{') {
             if let Some(end_brace) = find_matching_brace(after_ws) {
@@ -937,6 +1569,15 @@ fn parse_shorthand_command(input: &str) -> Option<ActionCommand> {
     let verb = parts.next()?.to_ascii_lowercase();
 
     match verb.as_str() {
+        "annotate" => {
+            let x = parts.next()?.parse().ok()?;
+            let y = parts.next()?.parse().ok()?;
+            let text = collect_rest(parts);
+            let mut fields = text.splitn(3, '|').map(str::trim);
+            Some(ActionCommand::GuideNote {x,y,title:fields.next()?.into(),
+                body:fields.next().unwrap_or_default().into(),
+                path:fields.next().unwrap_or_default().into(),color:String::new()})
+        }
         "circle" | "guide_circle" => {
             let x = parts.next()?.parse::<f32>().ok()?;
             let y = parts.next()?.parse::<f32>().ok()?;
@@ -1041,7 +1682,7 @@ fn parse_shorthand_command(input: &str) -> Option<ActionCommand> {
                 })
             }
         }
-        "windows" | "list_windows" => Some(ActionCommand::ListWindows),
+        "windows" | "list_windows" if lower.trim() == verb => Some(ActionCommand::ListWindows),
         "open_folder" | "folder" => {
             let path = input.split_once(' ')?.1.trim().trim_matches('"').to_string();
             if path.is_empty() {
@@ -1059,6 +1700,25 @@ fn parse_shorthand_command(input: &str) -> Option<ActionCommand> {
                 title: if rest.is_empty() { None } else { Some(rest) },
             })
         }
+        "manage_window" => {
+            let op = parts.next()?.to_ascii_lowercase();
+            let rest = collect_rest(parts);
+            Some(ActionCommand::ManageWindow {
+                op,
+                dx: None,
+                dy: None,
+                x: None,
+                y: None,
+                width: None,
+                height: None,
+                window_id: None,
+                title: if rest.is_empty() { None } else { Some(rest) },
+            })
+        }
+        "open_search_result" => Some(ActionCommand::OpenSearchResult {
+            query: String::new(),
+            rank: parts.next().and_then(|s| s.parse::<usize>().ok()),
+        }),
         "browser_search" => {
             let query = input.split_once(' ')?.1.trim().to_string();
             if query.is_empty() {
@@ -1071,7 +1731,12 @@ fn parse_shorthand_command(input: &str) -> Option<ActionCommand> {
             let x = parts.next()?.parse::<f32>().ok()?;
             let y = parts.next()?.parse::<f32>().ok()?;
             let delta_y = parts.next()?.parse::<i32>().ok()?;
-            Some(ActionCommand::Scroll { x, y, delta_y })
+            Some(ActionCommand::Scroll {
+                x: Some(x),
+                y: Some(y),
+                delta_y,
+                window_id: None,
+            })
         }
         "element" | "click_element" => {
             let id = parts
@@ -1079,10 +1744,34 @@ fn parse_shorthand_command(input: &str) -> Option<ActionCommand> {
                 .trim_start_matches('#')
                 .parse::<usize>()
                 .ok()?;
-            Some(ActionCommand::ClickElement { element_id: id })
+            Some(ActionCommand::ClickElement { element_id: id, snapshot_id: None })
         }
-        "clear" | "clear_overlay" => Some(ActionCommand::ClearOverlay),
-        "inspect" | "scan" | "ui" => Some(ActionCommand::InspectUi),
+        "right_click_element" => {
+            let id = parts
+                .next()?
+                .trim_start_matches('#')
+                .parse::<usize>()
+                .ok()?;
+            Some(ActionCommand::RightClickElement { element_id: id, snapshot_id: None })
+        }
+        "double_click_element" => {
+            let id = parts
+                .next()?
+                .trim_start_matches('#')
+                .parse::<usize>()
+                .ok()?;
+            Some(ActionCommand::DoubleClickElement { element_id: id, snapshot_id: None })
+        }
+        "right_click_target" => {
+            let name = input.split_once(' ')?.1.trim().trim_matches('"').to_string();
+            (!name.is_empty()).then_some(ActionCommand::RightClickTarget { name })
+        }
+        "double_click_target" => {
+            let name = input.split_once(' ')?.1.trim().trim_matches('"').to_string();
+            (!name.is_empty()).then_some(ActionCommand::DoubleClickTarget { name })
+        }
+        "clear" | "clear_overlay" if lower.trim() == verb => Some(ActionCommand::ClearOverlay),
+        "inspect" | "scan" | "ui" if lower.trim() == verb => Some(ActionCommand::InspectUi),
         "stop" | "halt" | "abort" if lower.trim() == verb => Some(ActionCommand::Stop),
         _ => None,
     }
@@ -1090,6 +1779,50 @@ fn parse_shorthand_command(input: &str) -> Option<ActionCommand> {
 
 fn collect_rest<'a>(parts: impl Iterator<Item = &'a str>) -> String {
     parts.collect::<Vec<_>>().join(" ")
+}
+
+pub fn unsafe_excel_prefix(value: &str) -> bool {
+    let t = value.trim_start();
+    t.starts_with(['=', '@']) || (t.starts_with(['+', '-']) && !t.parse::<f64>().is_ok_and(f64::is_finite))
+}
+
+pub fn validate_table_matrix(
+    headers: &[String],
+    rows: &[Vec<String>],
+) -> Result<Vec<Vec<String>>, String> {
+    let mut matrix: Vec<Vec<String>> = Vec::with_capacity(rows.len() + usize::from(!headers.is_empty()));
+    if !headers.is_empty() {
+        matrix.push(headers.to_vec());
+    }
+    matrix.extend(rows.iter().cloned());
+    if matrix.is_empty() {
+        return Err("Table must include at least one row or header".into());
+    }
+    if matrix.len() > 500 {
+        return Err("Table exceeds maximum of 500 rows".into());
+    }
+    let col_count = matrix.iter().map(|r| r.len()).max().unwrap_or(0);
+    if col_count == 0 {
+        return Err("Table must include at least one column".into());
+    }
+    if col_count > 16 {
+        return Err("Table exceeds maximum of 16 columns".into());
+    }
+    for row in &mut matrix {
+        for cell in row.iter() {
+            if cell.len() > 256 {
+                return Err("Table cell exceeds 256 bytes".into());
+            }
+            if cell.chars().any(char::is_control) {
+                return Err("Embedded control characters are not permitted in table cells".into());
+            }
+            if unsafe_excel_prefix(cell) {
+                return Err("Refused formula-prefixed table cell".into());
+            }
+        }
+        row.resize(col_count, String::new());
+    }
+    Ok(matrix)
 }
 
 pub fn now_hms() -> String {
@@ -1108,17 +1841,24 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_norm_to_screen_clamps() {
-        assert_eq!(norm_to_screen(0.0, 0.0, 1920, 1080), (0, 0));
-        assert_eq!(norm_to_screen(1000.0, 1000.0, 1920, 1080), (1919, 1079));
-        assert_eq!(norm_to_screen(500.0, 500.0, 1920, 1080), (960, 540));
-        assert_eq!(norm_to_screen(-20.0, 1500.0, 1001, 1001), (0, 1000));
+    fn parses_config_with_utf8_bom() {
+        let bom_json = "\u{feff}{\"control_mode\":\"ActWithGuardrails\",\"confirm_risky_actions\":true}";
+        let cfg = AppConfig::parse_json_str(bom_json).expect("BOM config should parse");
+        assert_eq!(cfg.control_mode, ControlMode::ActWithGuardrails);
     }
 
     #[test]
-    fn test_parse_inline_skydive_tags() {
-        let msg = r#"Look at the top right [SKYDIVE:{"action":"guide_circle","x":850,"y":120,"label":"Settings"}] and then [SKYDIVE:{"action":"click","x":850,"y":120}] please."#;
-        let cmds = parse_skydive_commands(msg);
+    fn test_norm_to_screen_clamps() {
+        assert_eq!(normalized_offset(0.0, 0.0, 1920, 1080), (0, 0));
+        assert_eq!(normalized_offset(1000.0, 1000.0, 1920, 1080), (1919, 1079));
+        assert_eq!(normalized_offset(500.0, 500.0, 1920, 1080), (960, 540));
+        assert_eq!(normalized_offset(-20.0, 1500.0, 1001, 1001), (0, 1000));
+    }
+
+    #[test]
+    fn test_parse_inline_quickshot_tags() {
+        let msg = r#"Look at the top right [QUICKSHOT:{"action":"guide_circle","x":850,"y":120,"label":"Settings"}] and then [QUICKSHOT:{"action":"click","x":850,"y":120}] please."#;
+        let cmds = parse_quickshot_commands(msg);
         assert_eq!(cmds.len(), 2);
         match &cmds[0] {
             ActionCommand::GuideCircle { x, y, label, .. } => {
@@ -1140,7 +1880,7 @@ mod tests {
     #[test]
     fn test_parse_shorthand_commands() {
         assert_eq!(
-            parse_skydive_commands("circle 500 300 Click here"),
+            parse_quickshot_commands("circle 500 300 Click here"),
             vec![ActionCommand::GuideCircle {
                 x: 500.0,
                 y: 300.0,
@@ -1150,14 +1890,14 @@ mod tests {
             }]
         );
         assert_eq!(
-            parse_skydive_commands("hotkey Ctrl+Shift+Esc"),
+            parse_quickshot_commands("hotkey Ctrl+Shift+Esc"),
             vec![ActionCommand::Hotkey {
                 keys: vec!["ctrl".into(), "shift".into(), "esc".into()],
                 window_id: None,
             }]
         );
         assert_eq!(
-            parse_skydive_commands("type Hello world"),
+            parse_quickshot_commands("type Hello world"),
             vec![ActionCommand::TypeText {
                 text: "Hello world".into(),
                 press_enter: Some(false),
@@ -1165,20 +1905,26 @@ mod tests {
             }]
         );
         assert_eq!(
-            parse_skydive_commands("windows"),
+            parse_quickshot_commands("windows"),
             vec![ActionCommand::ListWindows]
         );
         assert_eq!(
-            parse_skydive_commands(r#"folder "C:\Users""#),
+            parse_quickshot_commands(r#"folder "C:\Users""#),
             vec![ActionCommand::OpenFolder {
                 path: r#"C:\Users"#.into(),
             }]
         );
         assert_eq!(
-            parse_skydive_commands("clear"),
+            parse_quickshot_commands("clear"),
             vec![ActionCommand::ClearOverlay]
         );
-        assert_eq!(parse_skydive_commands("stop"), vec![ActionCommand::Stop]);
+        assert!(!overlay_request("Draw an icon in Paint"));
+        assert!(!overlay_request("Write button text in Notepad"));
+        assert!(overlay_request("circle on this screen"));
+        assert!(overlay_request("arrow over this button"));
+        assert!(overlay_request("box directly on my desktop"));
+        assert!(overlay_request("annotate this"));
+        assert_eq!(parse_quickshot_commands("stop"), vec![ActionCommand::Stop]);
     }
 
     #[test]
@@ -1246,4 +1992,23 @@ mod tests {
 
         assert_eq!(video_quality_to_jpeg(1.0), 75);
     }
+}
+
+#[test]
+fn plaintext_authentication_is_never_serialized() {
+    let mut cfg = AppConfig::default();
+    cfg.gemini_api_key = "test-sensitive".into();
+    let output = serde_json::to_string(&cfg).unwrap();
+    assert!(!output.contains("test-sensitive"));
+}
+
+#[test]
+fn explicit_stops_accept_polite_requests() {
+    assert_eq!(
+        stop_intent("Could you please stop listening?"),
+        Some("stop_listening")
+    );
+    assert_eq!(stop_intent("Please, end desktop control."), Some("end_control"));
+    assert_eq!(stop_intent("Do not stop listening."), None);
+    assert_eq!(stop_intent("Tell me how to stop listening"), None);
 }

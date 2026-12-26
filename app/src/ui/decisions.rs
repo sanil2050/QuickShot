@@ -10,23 +10,73 @@ impl Drop for Handle {
     fn drop(&mut self) { unsafe { let _ = WinHttpCloseHandle(self.0); } }
 }
 
-fn post(key: &str, body: &[u8]) -> Result<Value, String> {
-    if key.is_empty() || !key.bytes().all(|c| c.is_ascii_alphanumeric() || b"_-.".contains(&c)) {
+fn post(key: &str, body: &[u8], guard: &InputGuard) -> Result<Value, String> {
+    if key.is_empty()
+        || !key
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b"_-.".contains(&c))
+    {
         return Err("Check Gemini API key".into());
     }
+    let began = Instant::now();
     let error = |_| "Decision network error".to_string();
     let headers: Vec<u16> = format!("Content-Type: application/json\r\nx-goog-api-key: {key}\r\n").encode_utf16().collect();
     unsafe {
-        let session = Handle(WinHttpOpen(w!("QuickShot"), WINHTTP_ACCESS_TYPE_NO_PROXY, PCWSTR::null(), PCWSTR::null(), 0));
-        if session.0.is_null() { return Err("Cannot start HTTP".into()); }
-        WinHttpSetTimeouts(session.0, 2500, 3000, 3000, 5000).map_err(error)?;
-        let conn = Handle(WinHttpConnect(session.0, w!("generativelanguage.googleapis.com"), 443, 0));
-        if conn.0.is_null() { return Err("Cannot connect".into()); }
-        let req = Handle(WinHttpOpenRequest(conn.0, w!("POST"), w!("/v1beta/decisions"), PCWSTR::null(), PCWSTR::null(), null(), WINHTTP_FLAG_SECURE));
-        if req.0.is_null() { return Err("Cannot open request".into()); }
-        WinHttpSetOption(Some(req.0), WINHTTP_OPTION_REDIRECT_POLICY, Some(&WINHTTP_OPTION_REDIRECT_POLICY_NEVER.to_ne_bytes())).map_err(error)?;
+        if guard.stopped() || began.elapsed() > std::time::Duration::from_secs(8) {
+            return Err("Decision cancelled".into());
+        }
+        let session = Handle(WinHttpOpen(
+            w!("QuickShot"),
+            WINHTTP_ACCESS_TYPE_NO_PROXY,
+            PCWSTR::null(),
+            PCWSTR::null(),
+            0,
+        ));
+        if session.0.is_null() {
+            return Err("Cannot start HTTP".into());
+        }
+        WinHttpSetTimeouts(session.0, 1200, 1500, 1500, 3000).map_err(error)?;
+        if guard.stopped() || began.elapsed() > std::time::Duration::from_secs(8) {
+            return Err("Decision cancelled".into());
+        }
+        let conn = Handle(WinHttpConnect(
+            session.0,
+            w!("generativelanguage.googleapis.com"),
+            443,
+            0,
+        ));
+        if conn.0.is_null() {
+            return Err("Cannot connect".into());
+        }
+        if guard.stopped() || began.elapsed() > std::time::Duration::from_secs(8) {
+            return Err("Decision cancelled".into());
+        }
+        let req = Handle(WinHttpOpenRequest(
+            conn.0,
+            w!("POST"),
+            w!("/v1beta/decisions"),
+            PCWSTR::null(),
+            PCWSTR::null(),
+            null(),
+            WINHTTP_FLAG_SECURE,
+        ));
+        if req.0.is_null() {
+            return Err("Cannot open request".into());
+        }
+        WinHttpSetOption(
+            Some(req.0),
+            WINHTTP_OPTION_REDIRECT_POLICY,
+            Some(&WINHTTP_OPTION_REDIRECT_POLICY_NEVER.to_ne_bytes()),
+        )
+        .map_err(error)?;
         let n = body.len() as u32;
+        if guard.stopped() || began.elapsed() > std::time::Duration::from_secs(8) {
+            return Err("Decision cancelled".into());
+        }
         WinHttpSendRequest(req.0, Some(&headers), Some(body.as_ptr().cast()), n, n, 0).map_err(error)?;
+        if guard.stopped() || began.elapsed() > std::time::Duration::from_secs(8) {
+            return Err("Decision cancelled".into());
+        }
         WinHttpReceiveResponse(req.0, null_mut()).map_err(error)?;
         let mut status = 0u32;
         let mut size = 4;
@@ -37,8 +87,13 @@ fn post(key: &str, body: &[u8]) -> Result<Value, String> {
         let mut buf = [0u8;4096];
         loop {
             let mut got = 0;
+            if guard.stopped() || began.elapsed() > std::time::Duration::from_secs(8) {
+                return Err("Decision cancelled".into());
+            }
             WinHttpReadData(req.0, buf.as_mut_ptr().cast(), 4096, &mut got).map_err(error)?;
-            if got == 0 { break; }
+            if got == 0 {
+                break;
+            }
             data.extend_from_slice(&buf[..got as usize]);
             if data.len() > 65536 { return Err("Response too large".into()); }
         }
@@ -53,7 +108,7 @@ fn select(v: &Value, labels: &[&str]) -> Option<usize> {
     (0..labels.len()).find(|i| choice == ((b'A'+*i as u8) as char).to_string())
 }
 
-fn advise(key: &str, prompt: &str) -> Result<String,String> {
+fn advise(key: &str, prompt: &str, guard: &InputGuard) -> Result<String, String> {
     let mut parts = prompt.split('|').map(str::trim);
     let intent = parts.next().unwrap_or_default();
     let labels: Vec<_> = parts.collect();
@@ -66,27 +121,52 @@ fn advise(key: &str, prompt: &str) -> Result<String,String> {
     let body = json!({"model":"gemini-decision-2","input":intent,"questions":{"answer":{
         "type":"choice","instructions":"Pick the single best matching option. Choose N if uncertain or ambiguous.",
         "criteria":criteria}}});
-    let v = post(key,body.to_string().as_bytes())?;
-    Ok(select(&v,&labels).map(|i|format!("Suggestion: {}",labels[i])).unwrap_or_else(||"No confident match".into()))
+    let v = post(key, body.to_string().as_bytes(), guard)?;
+    Ok(select(&v, &labels)
+        .map(|i| format!("Suggestion: {}", labels[i]))
+        .unwrap_or_else(|| "No confident match".into()))
 }
 
 impl QuickShotApp {
     pub(super) fn start_decision(&mut self, text: &str) {
-        if self.decision.is_some() { self.show_toast("Decision already pending"); return; }
+        if self.decision.is_some() || self.decision_worker.is_some() {
+            self.show_toast("Decision already pending");
+            return;
+        }
         let key = self.config.gemini_api_key.trim().to_owned();
         let prompt = text.to_owned();
         let (tx,rx) = mpsc::channel();
         self.overlay.hint_pointer("thinking", 1200);
-        self.decision = Some(rx);
-        thread::spawn(move || {
+        let guard = InputGuard::default();
+        self.decision = Some((rx, guard.clone()));
+        let worker = thread::Builder::new().name("Decision".into()).spawn(move || {
             let start = Instant::now();
-            let result = advise(&key,&prompt).unwrap_or_else(|e|e);
-            let _ = tx.send(format!("{result} ({} ms) · no action",start.elapsed().as_millis()));
+            let result = advise(&key, &prompt, &guard).unwrap_or_else(|e| e);
+            let _ = tx.send(format!(
+                "{result} ({} ms) · no action",
+                start.elapsed().as_millis()
+            ));
         });
+        match worker {
+            Ok(handle) => self.decision_worker = Some(handle),
+            Err(_) => {
+                self.decision = None;
+                self.show_toast("Could not start Decision worker");
+            }
+        }
     }
 
     pub(super) fn poll_decision(&mut self) {
-        if let Some(rx) = &self.decision {
+        if self
+            .decision_worker
+            .as_ref()
+            .is_some_and(|worker| worker.is_finished())
+        {
+            if let Some(handle) = self.decision_worker.take() {
+                let _ = handle.join();
+            }
+        }
+        if let Some((rx, _)) = &self.decision {
             let msg = match rx.try_recv() {
                 Ok(m) => m,
                 Err(mpsc::TryRecvError::Empty) => return,
@@ -109,7 +189,12 @@ fn uncertain_or_invented_choice_abstains() {
 #[ignore = "uses configured Gemini quota"]
 fn decision_smoke() {
     let start = Instant::now();
-    let response = advise(AppConfig::load().gemini_api_key.trim(),"Start File Explorer | Explorer | Notepad").unwrap();
-    println!("{response} {} ms",start.elapsed().as_millis());
-    assert_eq!(response,"Suggestion: Explorer");
+    let response = advise(
+        AppConfig::load().gemini_api_key.trim(),
+        "Start File Explorer | Explorer | Notepad",
+        &InputGuard::default(),
+    )
+    .unwrap();
+    println!("{response} {} ms", start.elapsed().as_millis());
+    assert_eq!(response, "Suggestion: Explorer");
 }

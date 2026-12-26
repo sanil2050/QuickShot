@@ -27,7 +27,7 @@ impl QuickShotApp {
 
     pub(super) fn render_header(&mut self, ctx: &egui::Context) {
         let s = scale(ctx);
-        let narrow = ctx.screen_rect().width() < 780. * s;
+        let narrow = ctx.screen_rect().width() < 830. * s;
         let top_h = if narrow { 85. } else { 46. } * s;
         let nav_h = 43. * s;
         egui::TopBottomPanel::top("workspace_header")
@@ -74,7 +74,7 @@ impl QuickShotApp {
                     self.cancel_actions("Control mode changed");
                     self.config.control_mode = if is_act {ControlMode::GuideOnly} else {ControlMode::ActWithGuardrails};
                     self.sync_overlay_rim();
-                    self.config.save();
+                    self.save_config();
                     self.log("Mode",format!("Switched to {}",self.config.control_mode.label()),ActivityKind::Info);
                 }
 
@@ -86,8 +86,8 @@ impl QuickShotApp {
     }
 
     fn tabs(&mut self, ui: &Ui, area: Rect, s: f32) {
-        let compact = area.width() < 684. * s;
-        let tiny = area.width() < 505. * s;
+        let compact = area.width() < 810. * s;
+        let tiny = area.width() < 590. * s;
         let mut x = area.left() + if compact { 6. } else { 14. } * s;
         for (idx, (tab, icon, title, short, span)) in [
             (
@@ -118,6 +118,7 @@ impl QuickShotApp {
                 "Safety",
                 161.,
             ),
+            (Tab::Brain, Icon::Database, "Brain", "Brain", 118.),
         ]
         .into_iter()
         .enumerate()
@@ -125,7 +126,7 @@ impl QuickShotApp {
             let selected = self.active_tab == tab;
             let name = if compact { short } else { title };
             let w = if compact {
-                (area.width() - 12. * s) * [0.20, 0.28, 0.30, 0.22][idx]
+                (area.width() - 12. * s) * [0.15, 0.24, 0.26, 0.19, 0.16][idx]
             } else {
                 span * s
             };
@@ -283,7 +284,7 @@ impl QuickShotApp {
                 {
                     self.config.speed_mode = self.config.speed_mode.next();
                     self.capture.set_speed_mode(self.config.speed_mode);
-                    self.config.save();
+                    self.save_config();
                 }
             });
     }

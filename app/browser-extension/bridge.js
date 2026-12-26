@@ -70,7 +70,7 @@ function quickShotConnect(token, status) {
 
   // Match only complete JSON objects, including nested batch actions and quoted delimiters.
   function* tags(text) {
-    const prefix = "[SKYDIVE:";
+    const prefix = "[QUICKSHOT:";
     for (let i = text.indexOf(prefix); i !== -1; i = text.indexOf(prefix, i + 1)) {
       const start = i + prefix.length;
       if (text[start] !== "{") continue;

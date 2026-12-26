@@ -13,16 +13,16 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WM_XBUTTONDOWN,
 };
 
-/// Double-Escape confirmation window.
+/// Double-Escape confirmation window
 pub const DOUBLE_ESCAPE_WINDOW_MS: u64 = 1000;
 
-/// High-byte prefix for synthetic mouse events.
+/// High-byte prefix for QuickShot's synthetic mouse events
 pub const SYNTHETIC_MOUSE_TAG_PREFIX: usize = 0xB400_0000;
 pub const SYNTHETIC_MOUSE_TAG_MASK: usize = 0xFF00_0000;
 
 static SYNTHETIC_KB_TAG: OnceLock<usize> = OnceLock::new();
 
-/// Per-process random nonzero `dwExtraInfo` tag for synthetic keyboard input.
+/// Per-process random nonzero `dwExtraInfo` tag for synthetic keyboard input
 pub fn synthetic_keyboard_tag() -> usize {
     *SYNTHETIC_KB_TAG.get_or_init(|| {
         let mut x = SystemTime::now()
@@ -48,12 +48,12 @@ pub fn synthetic_keyboard_tag() -> usize {
     })
 }
 
-/// Synthetic mouse `dwExtraInfo` tag carrying the `0xB400_0000` high-byte prefix.
+/// Synthetic mouse `dwExtraInfo` tag carrying the `0xB400_0000` high-byte prefix
 pub fn synthetic_mouse_tag() -> usize {
     SYNTHETIC_MOUSE_TAG_PREFIX | (synthetic_keyboard_tag() & 0x00FF_FFFF)
 }
 
-/// Recognizes injected mouse events (`(dwExtraInfo & 0xff000000) == 0xb4000000`).
+/// Recognizes QuickShot's injected mouse events (`(dwExtraInfo & 0xff000000) == 0xb4000000`).
 pub fn is_synthetic_mouse_extra_info(extra: usize) -> bool {
     (extra & SYNTHETIC_MOUSE_TAG_MASK) == SYNTHETIC_MOUSE_TAG_PREFIX
 }
@@ -64,7 +64,7 @@ pub enum DoubleEscapeOutcome {
     Triggered,
 }
 
-/// Double-Escape state machine.
+/// Double-Escape state machine
 #[derive(Debug, Clone)]
 pub struct DoubleEscapeTracker {
     window_ms: u64,
@@ -95,7 +95,7 @@ impl DoubleEscapeTracker {
     }
 }
 
-/// Unwraps 32-bit `KBDLLHOOKSTRUCT.time` against `GetTickCount64()`.
+/// Unwraps 32-bit `KBDLLHOOKSTRUCT.time` against `GetTickCount64()`
 fn unwrap_hook_timestamp_ms(event_time: u32) -> u64 {
     let tick = unsafe { GetTickCount64() };
     let delta = (tick as u32).wrapping_sub(event_time) as i32 as i64;
@@ -126,26 +126,42 @@ fn reason_slot() -> &'static Mutex<Option<String>> {
     TAKEOVER_REASON.get_or_init(|| Mutex::new(None))
 }
 
+static MONITOR_FAILED: AtomicBool = AtomicBool::new(false);
+pub fn monitor_available() -> bool {
+    !MONITOR_FAILED.load(Ordering::Acquire)
+}
+fn monitoring_failed(reason: &str) {
+    MONITOR_FAILED.store(true, Ordering::Release);
+    trigger_takeover(reason);
+}
+
 pub fn start_hooks() {
     if HOOKS_STARTED.swap(true, Ordering::SeqCst) {
         return;
     }
-    thread::Builder::new()
-        .name("skydive-safety-hooks".into())
+    if thread::Builder::new()
+        .name("quickshot-safety-hooks".into())
         .spawn(|| unsafe {
             let kb_hook: HHOOK =
                 SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard_hook_proc), None, 0)
                     .unwrap_or_default();
             let ms_hook: HHOOK =
                 SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_hook_proc), None, 0).unwrap_or_default();
-            let _keep = (kb_hook, ms_hook);
+            if kb_hook.0.is_null() || ms_hook.0.is_null() {
+                monitoring_failed("Global input monitoring unavailable. Restart QuickShot.");
+                return;
+            }
             let mut msg = MSG::default();
-            while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+            while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
                 let _ = TranslateMessage(&msg);
                 DispatchMessageW(&msg);
             }
+            monitoring_failed("Input monitoring stopped");
         })
-        .ok();
+        .is_err()
+    {
+        monitoring_failed("Unable to start input monitoring");
+    }
 }
 
 pub fn set_double_esc_enabled(enabled: bool) {
@@ -161,11 +177,12 @@ pub fn arm_physical_mouse_monitor(armed: bool) {
 }
 
 pub fn is_takeover_triggered() -> bool {
-    TAKEOVER_TRIGGERED.load(Ordering::SeqCst)
+    !monitor_available() || TAKEOVER_TRIGGERED.load(Ordering::SeqCst)
 }
 
 pub fn trigger_takeover(reason: &str) {
     TAKEOVER_TRIGGERED.store(true, Ordering::SeqCst);
+    crate::cursor_cloak::notify_physical_mouse_input();
     if let Ok(mut guard) = reason_slot().try_lock() {
         *guard = Some(reason.to_string());
     }
@@ -183,6 +200,7 @@ pub fn take_takeover_reason() -> Option<String> {
 }
 
 pub fn clear_takeover() {
+    if !monitor_available(){return}
     TAKEOVER_TRIGGERED.store(false, Ordering::SeqCst);
     if let Ok(mut tracker) = double_esc_slot().try_lock() {
         tracker.reset();
@@ -199,6 +217,18 @@ unsafe extern "system" fn keyboard_hook_proc(
 ) -> LRESULT {
     if n_code >= 0 {
         let info = &*(l_param.0 as *const KBDLLHOOKSTRUCT);
+        if info.flags.0 & 0x10 == 0 && info.dwExtraInfo != synthetic_keyboard_tag()
+            && matches!(w_param.0 as u32,WM_KEYDOWN|WM_SYSKEYDOWN) {
+            // Only a manual boundary. Never send the key, scan code or modifiers.
+            if !matches!(info.vkCode, 0x1b | 0x77) {
+                crate::brain::workflow::manual();
+                if PHYSICAL_MOUSE_ENABLED.load(Ordering::Relaxed)
+                    && MONITOR_PHYSICAL_MOUSE.swap(false, Ordering::SeqCst)
+                {
+                    trigger_takeover("Physical keyboard input");
+                }
+            }
+        }
         if info.vkCode == windows::Win32::UI::Input::KeyboardAndMouse::VK_F8.0 as u32
             && info.flags.0 & 0x10 == 0
             && info.dwExtraInfo != synthetic_keyboard_tag()
@@ -223,8 +253,8 @@ unsafe extern "system" fn keyboard_hook_proc(
                     false
                 };
                 if triggered {
-                    crate::cursor_cloak::notify_physical_mouse_input();
                     TAKEOVER_TRIGGERED.store(true, Ordering::SeqCst);
+                    crate::cursor_cloak::notify_physical_mouse_input();
                     if let Ok(mut slot) = reason_slot().try_lock() {
                         *slot = Some("Double-Escape kill switch pressed".to_string());
                     }
@@ -244,6 +274,7 @@ unsafe extern "system" fn mouse_hook_proc(
         && matches!(
             w_param.0 as u32,
             WM_MOUSEMOVE
+                | windows::Win32::UI::WindowsAndMessaging::WM_LBUTTONUP
                 | WM_LBUTTONDOWN
                 | WM_RBUTTONDOWN
                 | WM_MBUTTONDOWN
@@ -253,20 +284,25 @@ unsafe extern "system" fn mouse_hook_proc(
         )
     {
         let info = &*(l_param.0 as *const MSLLHOOKSTRUCT);
-        // LLMHF_INJECTED = 0x01; Synthetic mouse tag prefix = 0xB4000000
+        // LLMHF_INJECTED = 0x01; QuickShot synthetic mouse tag prefix = 0xB4000000
         let is_injected =
             (info.flags & 0x01) != 0 || is_synthetic_mouse_extra_info(info.dwExtraInfo);
+        if !is_injected {
+            crate::brain::workflow::pointer(w_param.0 as u32,info.pt.x,info.pt.y);
+        }
         if !is_injected && PHYSICAL_MOUSE_ENABLED.load(Ordering::Relaxed) {
             // Only hand over the cursor on physical mouse input when the user opts in;
             // otherwise Double-Escape is the sole handoff trigger so AI runs uninterrupted.
-            crate::cursor_cloak::notify_physical_mouse_input();
-            if w_param.0 as u32 == WM_MOUSEMOVE
+            // Button-up from Send or Approve is not a mouse movement. It must
+            // not uncloak the Windows pointer after the worker has resumed.
+            if w_param.0 as u32 != windows::Win32::UI::WindowsAndMessaging::WM_LBUTTONUP
                 && MONITOR_PHYSICAL_MOUSE.load(Ordering::Relaxed)
             {
                 MONITOR_PHYSICAL_MOUSE.store(false, Ordering::SeqCst);
                 TAKEOVER_TRIGGERED.store(true, Ordering::SeqCst);
+                crate::cursor_cloak::notify_physical_mouse_input();
                 if let Ok(mut slot) = reason_slot().try_lock() {
-                    *slot = Some("Physical mouse moved — instant handoff".to_string());
+                    *slot = Some("Physical mouse input — instant handoff".to_string());
                 }
             }
         }
@@ -284,11 +320,57 @@ pub fn assess_risk(
     let win_lower = foreground_title.to_ascii_lowercase();
 
     match cmd {
-        ActionCommand::GuideCircle { .. }
+        ActionCommand::ClearLastText => RiskAssessment {
+            level: RiskLevel::HighRisk, reason: "Confirm removal from the same unchanged text field".into()
+        },
+        ActionCommand::VisualClick { label, .. } => {
+            let low = label.to_ascii_lowercase();
+            let title_low = foreground_title.to_ascii_lowercase();
+            let sensitive_terms = [
+                "password", "passwd", "passcode", "credential", "login", "log in", "sign in",
+                "signin", "sign-in", "log-in", "cvv", "cvc", "credit card", "debit card",
+                "bank", "wire", "billing", "payment", "checkout", "place order", "purchase",
+                "auth", "2fa", "mfa", "otp", "token", "secret", "api key", "ssn",
+                "account", "security", "permission", "admin", "uac", "uninstall",
+            ];
+            let has_sensitive = sensitive_terms.iter().any(|t| contains_phrase(&low, t))
+                || ["password", "credential", "payment", "checkout", "sign in", "log in", "uac"]
+                    .iter()
+                    .any(|t| contains_phrase(&title_low, t));
+            if let Some(verb) = find_risky_click_verb(&low) {
+                RiskAssessment {
+                    level: RiskLevel::HighRisk,
+                    reason: format!("Visual coordinate click on “{label}” contains high-risk action \"{verb}\""),
+                }
+            } else if has_sensitive {
+                RiskAssessment {
+                    level: RiskLevel::HighRisk,
+                    reason: format!("Visual coordinate click on “{label}” targets a sensitive surface"),
+                }
+            } else {
+                RiskAssessment {
+                    level: RiskLevel::Caution,
+                    reason: format!("Visual coordinate click on “{label}”"),
+                }
+            }
+        },
+        ActionCommand::ExcelCutRange { .. } => RiskAssessment {
+            level: RiskLevel::HighRisk, reason: "Confirm the exact Excel cells before cutting to the clipboard".into()
+        },
+        ActionCommand::ExcelClearLast => RiskAssessment {
+            level: RiskLevel::HighRisk, reason: "Confirm the exact Excel range before clearing its contents".into()
+        },
+        ActionCommand::ExcelClearRange { range, .. } => RiskAssessment {
+            level: RiskLevel::HighRisk,
+            reason: format!("Confirm clearing explicit Excel range {range}"),
+        },
+        ActionCommand::ExcelStatus | ActionCommand::GuideCircle { .. }
         | ActionCommand::GuideBox { .. }
-        | ActionCommand::GuideArrow { .. }
+        | ActionCommand::GuideNote { .. } | ActionCommand::GuideArrow { .. }
         | ActionCommand::ClearOverlay
+        | ActionCommand::InspectPage { .. }
         | ActionCommand::InspectUi
+        | ActionCommand::DomInspect
         | ActionCommand::ListWindows
         | ActionCommand::MoveCursor { .. }
         | ActionCommand::Stop => RiskAssessment {
@@ -297,9 +379,20 @@ pub fn assess_risk(
         },
 
         ActionCommand::Hotkey { keys, .. } => {
-            let norm: Vec<String> = keys.iter().map(|k| k.to_ascii_lowercase()).collect();
+            let norm: Vec<String> = keys
+                .iter()
+                .map(|k| match k.trim().to_ascii_lowercase().as_str() {
+                    "control" => "ctrl".into(),
+                    "menu" => "alt".into(),
+                    "cmd" | "meta" | "super" | "windows" | "lwin" | "rwin" => "win".into(),
+                    other => other.to_owned(),
+                })
+                .collect();
             let joined = norm.join("+");
             if norm.iter().any(|k| k == "delete" || k == "del")
+                || (norm.iter().any(|k| k == "ctrl")
+                    && norm.iter().any(|k| k == "shift")
+                    && norm.iter().any(|k| k == "w" || k == "q"))
                 || (norm.contains(&"alt".to_string()) && norm.contains(&"f4".to_string()))
                 || ((norm.contains(&"win".to_string()) || norm.contains(&"super".to_string()))
                     && norm.contains(&"r".to_string()))
@@ -404,23 +497,68 @@ pub fn assess_risk(
             }
         }
 
-        ActionCommand::OpenApp { .. }
+        ActionCommand::PriceFilter { .. } => RiskAssessment {
+            level: RiskLevel::Caution,
+            reason: "Changing price filters on the current web page".into(),
+        },
+        ActionCommand::SearchWindows{..} | ActionCommand::DismissWindowsSearch | ActionCommand::BlenderGeneral | ActionCommand::BlenderTask{..}
+        | ActionCommand::OpenApp { .. }
+        | ActionCommand::ExcelSelectBlank | ActionCommand::ExcelSelectRange { .. } | ActionCommand::SelectChromeProfile { .. } | ActionCommand::LearnedClick { .. } | ActionCommand::DragBetween { .. } | ActionCommand::LocalFile { .. } | ActionCommand::DrawPicture { .. } | ActionCommand::EditPicture {..}
         | ActionCommand::OpenFolder { .. }
         | ActionCommand::FocusWindow { .. } => RiskAssessment {
             level: RiskLevel::Caution,
             reason: "Opening or switching the foreground application".into(),
         },
+        ActionCommand::FillTable { headers, rows, .. } => {
+            let dangerous_patterns = [
+                "rm ",
+                "rm -rf",
+                "del ",
+                "remove-item",
+                "format ",
+                "shutdown",
+                "drop table",
+                "sudo ",
+                "password",
+                "credit card",
+                "cvv",
+                "wire transfer",
+            ];
+            for cell in headers.iter().chain(rows.iter().flat_map(|r| r.iter())) {
+                let lower = cell.to_ascii_lowercase();
+                for pat in dangerous_patterns {
+                    if lower.contains(pat) {
+                        return RiskAssessment {
+                            level: RiskLevel::HighRisk,
+                            reason: format!(
+                                "Table cell contains sensitive pattern \"{}\"",
+                                pat.trim()
+                            ),
+                        };
+                    }
+                }
+            }
+            RiskAssessment {
+                level: RiskLevel::Caution,
+                reason: "Populating structured table in active window".to_string(),
+            }
+        }
+
         ActionCommand::OpenUrl { .. } => RiskAssessment {
-            level: RiskLevel::HighRisk,
-            reason: "Confirm the HTTPS address before opening it in your browser".into(),
+            level: RiskLevel::Caution,
+            reason: "Opening HTTPS address in browser".into(),
         },
-        ActionCommand::NewTab | ActionCommand::CloseTab | ActionCommand::CloseWindow { .. } => {
+        ActionCommand::CloseTab | ActionCommand::CloseWindow { .. } => RiskAssessment {
+            level: RiskLevel::Caution,
+            reason: "Closing verified tab or application window".into(),
+        },
+        ActionCommand::NewTab => {
             RiskAssessment {
                 level: RiskLevel::Caution,
                 reason: "Animated cursor click on tab or window button".into(),
             }
         }
-        ActionCommand::BrowserSearch { query } => {
+        ActionCommand::BrowserSearch { query } | ActionCommand::OpenSearchResult { query, .. } => {
             let lower = query.to_ascii_lowercase();
             let dangerous_patterns = [
                 "rm ",
@@ -453,7 +591,39 @@ pub fn assess_risk(
             level: RiskLevel::HighRisk,
             reason: "Each step must be evaluated separately".into(),
         },
-        ActionCommand::ClickTarget { .. } | ActionCommand::ClickElement { .. } => {
+        ActionCommand::ClickTarget { name }
+        | ActionCommand::RightClickTarget { name }
+        | ActionCommand::DoubleClickTarget { name } => {
+            let target_name = matched_element.map_or(name.as_str(), |el| el.name.as_str());
+            let lower = target_name.to_ascii_lowercase();
+            if let Some(verb) = find_risky_click_verb(&lower) {
+                return RiskAssessment {
+                    level: RiskLevel::HighRisk,
+                    reason: format!(
+                        "UI element \"{}\" contains high-risk action \"{}\"",
+                        target_name, verb
+                    ),
+                };
+            }
+            if matched_element.is_some() {
+                if let Some(verb) = find_risky_click_verb(&name.to_ascii_lowercase()) {
+                    return RiskAssessment {
+                        level: RiskLevel::HighRisk,
+                        reason: format!(
+                            "UI target \"{}\" contains high-risk action \"{}\"",
+                            name, verb
+                        ),
+                    };
+                }
+            }
+            RiskAssessment {
+                level: RiskLevel::Caution,
+                reason: "Clicking native accessibility control".to_string(),
+            }
+        }
+        ActionCommand::ClickElement { .. }
+        | ActionCommand::RightClickElement { .. }
+        | ActionCommand::DoubleClickElement { .. } => {
             if let Some(el) = matched_element {
                 let lower = el.name.to_ascii_lowercase();
                 if let Some(verb) = find_risky_click_verb(&lower) {
@@ -476,19 +646,109 @@ pub fn assess_risk(
             level: RiskLevel::Caution,
             reason: "Scrolling desktop window".to_string(),
         },
+        ActionCommand::ManageWindow { .. } => RiskAssessment {
+            level: RiskLevel::Safe,
+            reason: "Non-destructive window arrangement".to_string(),
+        },
+        ActionCommand::Zoom { .. } => RiskAssessment {
+            level: RiskLevel::Safe,
+            reason: "Non-destructive view zoom".to_string(),
+        },
+        ActionCommand::DomClick { label, .. } => {
+            if let Some(l) = label.as_deref() {
+                if let Some(verb) = find_risky_click_verb(&l.to_ascii_lowercase()) {
+                    return RiskAssessment {
+                        level: RiskLevel::HighRisk,
+                        reason: format!("DOM click label contains high-risk action \"{}\"", verb),
+                    };
+                }
+            }
+            RiskAssessment {
+                level: RiskLevel::Caution,
+                reason: "Click interactive DOM element".to_string(),
+            }
+        }
+        ActionCommand::DomType { submit:Some(true), .. } => RiskAssessment {
+            level: RiskLevel::HighRisk, reason: "Send this form to the current website?".into()
+        },
+        ActionCommand::DomType { text, .. } => {
+            let low = text.to_ascii_lowercase();
+            let sensitive = ["password", "passwd", "cvv", "credit card", "ssn", "api_key", "sk-", "bearer "]
+                .iter()
+                .any(|p| low.contains(p));
+            if sensitive {
+                return RiskAssessment {
+                    level: RiskLevel::HighRisk,
+                    reason: "DOM typing contains potentially sensitive text".to_string(),
+                };
+            }
+            RiskAssessment {
+                level: RiskLevel::Caution,
+                reason: "Type text into DOM element".to_string(),
+            }
+        }
+        ActionCommand::DomSelect { .. } => RiskAssessment {
+            level: RiskLevel::Caution,
+            reason: "Select option in DOM element".to_string(),
+        },
+        ActionCommand::Drag {
+            from_label,
+            to_label,
+            ..
+        } => {
+            let combined = format!(
+                "{} {}",
+                from_label.as_deref().unwrap_or(""),
+                to_label.as_deref().unwrap_or("")
+            );
+            if let Some(verb) = find_risky_click_verb(&combined) {
+                return RiskAssessment {
+                    level: RiskLevel::HighRisk,
+                    reason: format!("Drag target contains high-risk action \"{}\"", verb),
+                };
+            }
+            RiskAssessment {
+                level: RiskLevel::Caution,
+                reason: "Drag on desktop".to_string(),
+            }
+        }
     }
 }
 
+fn contains_phrase(text: &str, phrase: &str) -> bool {
+    let hay = text.as_bytes();
+    let needle = phrase.as_bytes();
+    if needle.is_empty() || needle.len() > hay.len() {
+        return false;
+    }
+    let is_word = |b: u8| b.is_ascii_alphanumeric();
+    let mut i = 0;
+    while i + needle.len() <= hay.len() {
+        if &hay[i..i + needle.len()] == needle {
+            let left_ok = i == 0 || !is_word(hay[i - 1]);
+            let right_ok = i + needle.len() == hay.len() || !is_word(hay[i + needle.len()]);
+            if left_ok && right_ok {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
 fn find_risky_click_verb(text: &str) -> Option<&'static str> {
+    let low = text.to_ascii_lowercase();
     let risky = [
         "confirm order",
+        "place order",
         "shut down",
+        "checkout",
         "uninstall",
         "purchase",
+        "transfer",
         "delete",
         "remove",
         "erase",
-        "format",
         "submit",
         "restart",
         "send",
@@ -496,8 +756,26 @@ fn find_risky_click_verb(text: &str) -> Option<&'static str> {
         "buy",
     ];
     for kw in risky {
-        if text.contains(kw) {
+        if contains_phrase(&low, kw) {
             return Some(kw);
+        }
+    }
+    if contains_phrase(&low, "format") {
+        let mut stripped = low.clone();
+        for benign in [
+            "format painter",
+            "format cells",
+            "conditional formatting",
+            "number format",
+            "format shape",
+            "format options",
+            "text format",
+            "font format",
+        ] {
+            stripped = stripped.replace(benign, " ");
+        }
+        if contains_phrase(&stripped, "format") {
+            return Some("format");
         }
     }
     None
@@ -521,6 +799,10 @@ mod tests {
 
     #[test]
     fn test_high_risk_hotkeys() {
+        for keys in [vec!["cmd"," r "],vec!["meta","r"],vec![" delete "],vec!["ctrl","shift"," del "],vec!["control","shift","w"]] {
+            let cmd=ActionCommand::Hotkey{keys:keys.into_iter().map(String::from).collect(),window_id:None};
+            assert_eq!(assess_risk(&cmd,"Browser",None).level,RiskLevel::HighRisk);
+        }
         let del = ActionCommand::Hotkey {
             keys: vec!["delete".into()],
             window_id: None,
@@ -590,9 +872,51 @@ mod tests {
             w: 80.0,
             h: 30.0,
         };
-        let cmd = ActionCommand::ClickElement { element_id: 4 };
+        let cmd = ActionCommand::ClickElement { element_id: 4, snapshot_id: None };
         assert_eq!(
             assess_risk(&cmd, "Gmail - Chrome", Some(&el)).level,
+            RiskLevel::HighRisk
+        );
+        assert_eq!(
+            assess_risk(&ActionCommand::DomInspect, "Chrome", None).level,
+            RiskLevel::Safe
+        );
+        assert_eq!(
+            assess_risk(&ActionCommand::DomClick { node_id: 3, snapshot_id: None, label: Some("Delete item".into()) }, "Chrome", None).level,
+            RiskLevel::HighRisk
+        );
+        assert_eq!(
+            assess_risk(&ActionCommand::DomClick { node_id: 3, snapshot_id: None, label: Some("Search".into()) }, "Chrome", None).level,
+            RiskLevel::Caution
+        );
+        assert_eq!(
+            assess_risk(&ActionCommand::DomType { node_id: 5, text: "password123".into(), snapshot_id: None, submit: None }, "Chrome", None).level,
+            RiskLevel::HighRisk
+        );
+        assert_eq!(
+            assess_risk(&ActionCommand::DomSelect { node_id: 6, value: "EUR".into(), snapshot_id: None }, "Chrome", None).level,
+            RiskLevel::Caution
+        );
+        // Whole-word risky verb & benign UI formatting exclusions
+        assert_eq!(find_risky_click_verb("format painter"), None);
+        assert_eq!(find_risky_click_verb("format cells"), None);
+        assert_eq!(find_risky_click_verb("number format"), None);
+        assert_eq!(find_risky_click_verb("display settings"), None); // substring "pay" / "display"
+        assert_eq!(find_risky_click_verb("format drive D:"), Some("format"));
+        assert_eq!(find_risky_click_verb("place order"), Some("place order"));
+        assert_eq!(find_risky_click_verb("wire transfer"), Some("transfer"));
+        assert_eq!(find_risky_click_verb("checkout now"), Some("checkout"));
+        // VisualClick is Caution on benign labels, HighRisk on sensitive/destructive labels
+        assert_eq!(
+            assess_risk(&ActionCommand::VisualClick { x: 500.0, y: 300.0, label: "OK".into() }, "AutoCAD", None).level,
+            RiskLevel::Caution
+        );
+        assert_eq!(
+            assess_risk(&ActionCommand::VisualClick { x: 500.0, y: 300.0, label: "Delete Layer".into() }, "AutoCAD", None).level,
+            RiskLevel::HighRisk
+        );
+        assert_eq!(
+            assess_risk(&ActionCommand::VisualClick { x: 500.0, y: 300.0, label: "Password field".into() }, "App", None).level,
             RiskLevel::HighRisk
         );
     }
@@ -620,4 +944,72 @@ mod tests {
         assert_eq!(tracker.on_escape(3101), DoubleEscapeOutcome::Armed);
         assert_eq!(tracker.on_escape(3600), DoubleEscapeOutcome::Triggered);
     }
+
+    #[test]
+    fn test_windows_super_hotkey_and_excel_range_risk() {
+        for key in ["windows", "super", "win", "lwin"] {
+            let cmd = ActionCommand::Hotkey {
+                keys: vec![key.into(), "r".into()],
+                window_id: None,
+            };
+            assert_eq!(assess_risk(&cmd, "Desktop", None).level, RiskLevel::HighRisk, "{key}");
+        }
+        assert_eq!(
+            assess_risk(
+                &ActionCommand::ExcelClearRange { range: "A1:A100".into(), window_id: None },
+                "Book1 - Excel",
+                None
+            ).level,
+            RiskLevel::HighRisk
+        );
+        assert_eq!(
+            assess_risk(
+                &ActionCommand::ExcelSelectRange { range: "D1".into(), window_id: None },
+                "Book1 - Excel",
+                None
+            ).level,
+            RiskLevel::Caution
+        );
+        assert_eq!(
+            assess_risk(
+                &ActionCommand::ManageWindow {
+                    op: "fit".into(),
+                    dx: None,
+                    dy: None,
+                    x: None,
+                    y: None,
+                    width: None,
+                    height: None,
+                    window_id: None,
+                    title: None,
+                },
+                "FilmCraft",
+                None
+            ).level,
+            RiskLevel::Safe
+        );
+        assert_eq!(
+            assess_risk(
+                &ActionCommand::Zoom {
+                    direction: "in".into(),
+                    steps: Some(2),
+                    window_id: None,
+                },
+                "Chrome",
+                None
+            ).level,
+            RiskLevel::Safe
+        );
+    }
 }
+    #[cfg(test)]
+    #[test]
+    fn audit_submit_must_require_confirmation() {
+        let cmd = ActionCommand::DomType {
+            node_id: 1,
+            text: "Sample".into(),
+            submit: Some(true),
+            snapshot_id: Some("dom:1".into()),
+        };
+        assert!(assess_risk(&cmd, "Demo - Google Chrome", None).level == RiskLevel::HighRisk);
+    }

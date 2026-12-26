@@ -1,20 +1,28 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod a11y;
+mod app_catalog;
 mod app_search;
 mod audio;
 mod bridge;
 mod browser_nav;
+mod price_intent;
+mod brain;
 mod capture;
+mod cdp;
+mod creative;
 mod cursor_cloak;
 mod events;
 mod executor;
 mod explorer_nav;
 mod gemini_live;
+mod inference;
+mod agent;
 mod native;
 mod overlay;
 mod protocol;
 mod safety;
+mod task_state;
 mod ui;
 
 use eframe::egui::Vec2;

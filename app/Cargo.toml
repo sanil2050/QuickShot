@@ -1,6 +1,6 @@
 [package]
 name = "quickshot"
-version = "0.1.0"
+version = "1.0.0"
 edition = "2021"
 
 [[bin]]
@@ -24,6 +24,12 @@ tungstenite = { version = "0.24", features = ["native-tls"] }
 webbrowser = "1.0"
 arboard = "3.4"
 windows = { version = "0.58", features = [
+    "Foundation_Collections",
+    "Globalization",
+    "Graphics_Imaging",
+    "Media_Ocr",
+    "Storage_Streams",
+    "Win32_System_WinRT",
     "Win32_Foundation",
     "Win32_Networking_WinHttp",
     "Win32_Storage_FileSystem",
@@ -31,6 +37,7 @@ windows = { version = "0.58", features = [
     "Win32_Media_Audio",
     "Win32_Media_Multimedia",
     "Win32_System_Com",
+    "Win32_System_Ole",
     "Win32_System_LibraryLoader",
     "Win32_System_SystemInformation",
     "Win32_System_Threading",

@@ -84,7 +84,7 @@ impl QuickShotApp {
         {
             if live {
                 self.cancel_actions("Session paused");
-                self.set_talking(false);
+                self.stop_voice();
                 self.session_state = SessionState::Idle;
                 self.sync_overlay_rim();
             } else {
@@ -128,6 +128,24 @@ impl QuickShotApp {
             egui::Image::from_texture(tex)
                 .rounding(8. * s)
                 .paint_at(ui, image_rect);
+            let hover=ui.input(|i|i.pointer.hover_pos().filter(|p|i.modifiers.ctrl && image_rect.contains(*p)));
+            // Shrink the crop, not its pixels. The Capture worker centers the
+            // smaller source region on the hovered point, even near a screen edge.
+            let ppp = ui.ctx().pixels_per_point();
+            let limit = (image_rect.size() * (0.65 * ppp)).floor();
+            self.capture.request_detail(hover.map(|p| (
+                (p.x-image_rect.left())/image_rect.width(), (p.y-image_rect.top())/image_rect.height(),
+                limit.x as usize, limit.y as usize,
+            )));
+            if let (Some(pos),Some(detail))=(hover,&self.detail_tex){
+                let size = detail.size_vec2() / ppp;
+                let x=if pos.x<image_rect.center().x{image_rect.right()-size.x}else{image_rect.left()};
+                let origin = pos2((x*ppp).round()/ppp, (image_rect.top()*ppp).round()/ppp);
+                let region=Rect::from_min_size(origin,size);
+                let p = p.with_clip_rect(image_rect.intersect(p.clip_rect()));
+                p.image(detail.id(),region,Rect::from_min_max(pos2(0.,0.),pos2(1.,1.)),Color32::WHITE);
+                p.rect_stroke(region,0.,Stroke::new(1_f32,TEXT_PRIMARY));
+            }
         } else {
             p.text(
                 screen.center(),
@@ -197,7 +215,7 @@ impl QuickShotApp {
         let stats = rect(inner.left(), screen.bottom(), inner.width(), metric_h);
         ui.interact(stats, ui.id().with("screen_metrics"), egui::Sense::hover())
             .on_hover_text(format!(
-                "Local preview {:.1} FPS   ·   Capture {:.1} FPS\nJPEG stream {:.1} FPS   ·   {} frames encoded   ·   Change {:.1}%",
+                "Hold Ctrl over the feed for a native-resolution detail view.\nLocal preview {:.1} FPS   ·   Capture {:.1} FPS\nJPEG stream {:.1} FPS   ·   {} frames encoded   ·   Change {:.1}%",
                 tel.preview_fps, tel.capture_fps, tel.stream_fps, tel.frames_sent, tel.diff_pct
             ));
         if let Some(err) = tel.last_error {
@@ -236,17 +254,17 @@ impl QuickShotApp {
         );
     }
 
-    pub(super) fn toggle_voice_input(&mut self, from_mini: bool) {
+    pub(super) fn toggle_voice_input(&mut self, _from_mini: bool) {
         if self.manual_voice && self.gemini.is_connected() {
             self.show_toast("Push to talk · hold F8 to speak, release to send");
         } else if self.mic.is_active() {
-            self.mic.stop();
+            self.stop_voice();
+        } else if !self.gemini.is_connected() {
+            self.show_toast("Connect Gemini Live API first, or use the microphone in your browser.");
         } else {
-            if from_mini
-                && self.session_state == SessionState::PausedTakeover
-                && self.pending_approval.is_none()
-            {
-                self.resume_live();
+            if self.session_state != SessionState::Live {
+                self.show_toast("Resume Live before starting the microphone.");
+                return;
             }
             self.mic.set_pcm_sender(self.gemini.pcm_sender());
             self.mic.start();
@@ -258,27 +276,83 @@ impl QuickShotApp {
         if text.is_empty() {
             return;
         }
-        self.command_input.clear();
+        if crate::gemini_live::is_detail_request(&text)
+            && (self.session_state != SessionState::Live || !self.gemini.is_connected())
+        {
+            self.show_toast("Connect Gemini Live and resume the session before reading cursor detail.");
+            return;
+        }
         if from_mini
+            && crate::protocol::stop_intent(&text).is_none()
             && self.session_state == SessionState::PausedTakeover
             && self.pending_approval.is_none()
         {
-            self.resume_live();
+            self.show_toast("Resume Live before sending a command.");
+            return;
+        }
+        self.command_input.clear();
+        if let Some(win)=self.last_external_window.as_ref(){
+            self.brain.experience.note_goal(win,&text,Instant::now());
         }
         self.gemini.cancel_visual();
+        let mut words=text.split_whitespace();
+        if words.next().is_some_and(|v|v.eq_ignore_ascii_case("annotate"))
+            && words.next().is_some_and(|v|v.parse::<f32>().is_ok()) {
+            let notes = parse_quickshot_commands(&text);
+            if matches!(notes.as_slice(), [ActionCommand::GuideNote {..}]) {
+                self.enqueue_group("HUD Input".into(), notes);
+            } else {
+                self.show_toast("Try annotate 180 220 Title | Description");
+            }
+            return;
+        }
+        if crate::protocol::overlay_request(&text) && crate::protocol::stop_intent(&text).is_none() {
+            if let Some(ink)=crate::protocol::local_ink(&text){
+                self.enqueue_command("HUD Input".into(),ink);
+                return;
+            }
+            if self.gemini.is_connected() {
+                self.gemini.send_text(text.clone(), Instant::now());
+                self.transcripts.push_back((now_hms(), "You".into(), text));
+                while self.transcripts.len()>500 { self.transcripts.pop_front(); }
+            } else {
+                self.show_toast("Connect Gemini Live or try annotate 180 220 Title | Description");
+            }
+            return;
+        }
+        if crate::protocol::stop_intent(&text).is_none()
+            && self.plan_goal(&text,self.last_external_window.clone(),InputGuard::default(),Instant::now()){return;}
         if self.route_local(&text) {
             return;
         }
-        let cmds = parse_skydive_commands(&text);
+        let cmds = if self.gemini.is_connected()
+            && text.to_lowercase().starts_with("type ")
+            && !text.starts_with("type \"")
+        {
+            vec![]
+        } else {
+            parse_quickshot_commands(&text)
+        };
         if !cmds.is_empty() {
             self.enqueue_group("HUD Input".into(), cmds);
+        } else if self.last_external_window.as_ref().is_some_and(|w|
+            crate::native::verify_window_alive(w).is_ok() && self.brain.flows.exact_saved(&text,&w.process)) {
+            if self.mini_pill {self.expand(&self.ctx.clone());}
+            self.active_tab=Tab::Brain;
+            self.brain.workflow_review(&text);
         } else if self.gemini.is_connected() {
             let t0 = Instant::now();
             self.overlay.hint_pointer("thinking", 1200);
             self.gemini.send_text(text.clone(), t0);
             self.transcripts.push_back((now_hms(), "You".into(), text));
+            while self.transcripts.len() > 500 { self.transcripts.pop_front(); }
         } else {
-            self.show_toast("Unrecognized command — try 'Open File Explorer'");
+            if self.last_external_window.as_ref().is_some_and(|w|crate::brain::agentnet::hint(&text,Some(&w.process)).is_some())
+                || crate::brain::agentnet::hint(&text,None).is_some(){
+                if self.mini_pill{self.expand(&self.ctx.clone());}
+                self.active_tab=Tab::Brain;
+                self.brain.guide(&text);
+            }else{self.show_toast("No local match. Try 'guide Excel pivot table' or 'workflows'.");}
         }
     }
 
@@ -300,8 +374,9 @@ impl QuickShotApp {
             .id(id).hint_text(RichText::new("Type a command…").color(TEXT_MUTED))
             .font(FontId::proportional(16.5*s)).frame(false).margin(egui::Margin::ZERO)
             .min_size(input.size()).desired_width(input.width()).vertical_align(egui::Align::Center))
-            .on_hover_text("Enter a command, JSON, or a [SKYDIVE:{…}] tag.\nTry circle 500 350 Click here, arrow 260 550 500 350 Look, box 120 120 260 120 Panel, or clear.");
+            .on_hover_text("Enter a command, JSON, or a [QUICKSHOT:{…}] tag.\nTry circle 500 350 Click here, arrow 260 550 500 350 Look, box 120 120 260 120 Panel, or clear.");
 
+        ui.ctx().accesskit_node_builder(response.id, |node| node.set_name("Control computer command input"));
         let mic = if self.mic.is_active() {
             Button::icon("Mute microphone", Icon::Mic).tint(ACCENT_EMERALD)
         } else {
@@ -326,6 +401,9 @@ impl QuickShotApp {
         let send = Button::icon("Send command", Icon::Send)
             .tone(Tone::Primary)
             .show(ui, row.with_min_x(row.right() - 41. * s), 19. * s);
+        if response.has_focus() {
+            ui.ctx().request_repaint_after(Duration::from_millis(16));
+        }
         if (send.clicked()
             || (response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter))))
             && !self.command_input.trim().is_empty()
@@ -341,7 +419,7 @@ impl QuickShotApp {
             CHROME,
             Stroke::new(1_f32, Color32::from_rgb(49, 56, 67)),
         );
-        let full = area.width() > 592. * s;
+        let full = area.width() > 671. * s;
         let offset = if full { 121. } else { 9. } * s;
         let cy = area.center().y;
         if full {
@@ -354,7 +432,7 @@ impl QuickShotApp {
             );
             divider(ui, area.left() + 103. * s, cy, 21. * s);
         }
-        let k = ((area.width() - offset - 9. * s) / 467.).min(s);
+        let k = ((area.width() - offset - 9. * s) / 546.).min(s);
         let mut x = area.left() + offset;
         let mut tool = |title, icon, len: f32, hint: &str| {
             let btn = Button::new(title).with(icon).show(
@@ -365,6 +443,14 @@ impl QuickShotApp {
             x += (len + 10.) * k;
             btn.on_hover_text(hint).clicked()
         };
+        if tool("Note", Icon::Spark, 69., "Animate a screen note. Try: annotate 180 220 Title | Description") {
+            self.enqueue_command("Test".into(), ActionCommand::GuideNote {
+                x: 180., y: 240., title: "1. Screen notes".into(),
+                body: "Point to a detail without changing the app.".into(),
+                path: "180,230 180,180 320,180 310,170;320,180 310,190".into(),
+                color: "cyan".into(),
+            });
+        }
         if tool("Circle", Icon::Circle, 79., "Test guide circle") {
             self.enqueue_command(
                 "Test".into(),
@@ -597,11 +683,15 @@ impl QuickShotApp {
                     }
                     if action(Button::new("Extension folder").with(Icon::Puzzle), 148.) {
                         if let Ok(mut exe) = std::env::current_exe() {
-                            // From target/<profile>/QuickShot.exe to the bundled extension.
-                            for _ in 0..3 {
-                                exe.pop();
+                            exe.pop();
+                            let mut ext_dir = exe.join("browser-extension");
+                            if !ext_dir.join("manifest.json").is_file() {
+                                ext_dir = exe.join("../../browser-extension");
                             }
-                            let ext_dir = exe.join("browser-extension");
+                            if !ext_dir.join("manifest.json").is_file() {
+                                self.show_toast("QuickShot browser extension folder missing.");
+                                return;
+                            }
                             let _ = std::process::Command::new("explorer").arg(ext_dir).spawn();
                         }
                     }
@@ -623,6 +713,15 @@ impl QuickShotApp {
             TEXT_PRIMARY,
         );
         let more = rect(body.right() - 75. * s, cy - 13. * s, 75. * s, 26. * s);
+        if !self.transcripts.is_empty() {
+            let copy = rect(more.left() - 32. * s, cy - 13. * s, 28. * s, 26. * s);
+            let response = click(ui, copy, "Copy Transcript").on_hover_text("Copy Transcript");
+            draw(ui.painter(), Icon::Copy, copy.center(), 15. * s, ACCENT);
+            if response.clicked() {
+                let text = super::format_live_transcript(&self.transcripts);
+                self.copy_to_clipboard(&text, "Copied live transcript");
+            }
+        }
         let view = click(ui, more, "View all events");
         let link_color = if view.hovered() || view.has_focus() {
             ACCENT

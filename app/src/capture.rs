@@ -15,11 +15,14 @@ use windows::Win32::Graphics::Gdi::{
     ReleaseDC, SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HBITMAP, HDC,
     HGDIOBJ, SRCCOPY,
 };
-use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CXSCREEN, SM_CYSCREEN};
+use windows::Win32::UI::WindowsAndMessaging::{
+    GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
+};
 
 #[derive(Clone)]
 #[allow(dead_code)]
 pub struct CapturedFrame {
+    pub captured_at: Instant,
     pub seq: u64,
     pub jpeg_bytes: Arc<Vec<u8>>,
     pub width: u32,
@@ -31,11 +34,15 @@ const PREVIEW_MAX_EDGE: u32 = 1920;
 const PREVIEW_INTERVAL: Duration = Duration::from_nanos(1_000_000_000 / 30);
 
 pub struct PreviewFrame {
+    pub captured_at: Instant,
+    pub detail: Option<egui::ColorImage>,
     pub seq: u64,
     pub image: egui::ColorImage,
 }
 
 pub struct CaptureConfig {
+    detail: Mutex<Option<(f32, f32, usize, usize)>>,
+    region: Mutex<Option<RegionRequest>>,
     pub enabled: AtomicBool,
     pub preview_enabled: AtomicBool,
     preview_repaint: OnceLock<egui::Context>,
@@ -60,7 +67,31 @@ pub struct CaptureTelemetry {
     pub last_error: Option<String>,
 }
 
+struct RegionRequest {
+    local: (i32, i32),
+    geometry: (i32, i32, i32, i32),
+    reply: std::sync::mpsc::SyncSender<Vec<u8>>,
+}
+
+impl RegionRequest {
+    fn complete(self, pixels:&[u8], sw:usize,sh:usize){
+        if self.geometry!=crate::protocol::desktop_geometry() || (sw,sh)!=(self.geometry.2 as usize,self.geometry.3 as usize){return}
+        let (w,h)=(640.min(sw),360.min(sh));
+        let (x,y)=self.local;
+        if x<0 || y<0 || x as usize>=sw || y as usize>=sh{return}
+        let left=(x as usize).saturating_sub(w/2).min(sw-w);
+        let top=(y as usize).saturating_sub(h/2).min(sh-h);
+        let mut rgb=Vec::with_capacity(w*h*3);
+        for row in top..top+h {
+            let base=(row*sw+left)*4;
+            for p in pixels[base..base+w*4].chunks_exact(4){rgb.extend_from_slice(&[p[2],p[1],p[0]]);}
+        }
+        if let Ok(data)=encode_jpeg(&rgb,w as u32,h as u32,94){let _=self.reply.try_send(data);}
+    }
+}
+
 pub struct ScreenCaptureService {
+    worker: Option<thread::JoinHandle<()>>,
     config: Arc<CaptureConfig>,
     latest_jpeg: Arc<Mutex<Option<CapturedFrame>>>,
     latest_preview: Arc<Mutex<Option<PreviewFrame>>>,
@@ -78,6 +109,8 @@ impl ScreenCaptureService {
             VIDEO_QUALITY_DEFAULT
         };
         let config = Arc::new(CaptureConfig {
+            detail: Mutex::new(None),
+            region: Mutex::new(None),
             enabled: AtomicBool::new(true),
             preview_enabled: AtomicBool::new(true),
             preview_repaint: OnceLock::new(),
@@ -112,8 +145,8 @@ impl ScreenCaptureService {
         let stop_clone = Arc::clone(&stop_flag);
         let seq_clone = Arc::clone(&seq_counter);
 
-        thread::Builder::new()
-            .name("skydive-capture".into())
+        let worker = thread::Builder::new()
+            .name("quickshot-capture".into())
             .spawn(move || {
                 capture_loop(
                     cfg_clone, jpeg_clone, prev_clone, tel_clone, stop_clone, seq_clone,
@@ -121,7 +154,13 @@ impl ScreenCaptureService {
             })
             .ok();
 
+        if worker.is_none() {
+            if let Ok(mut t) = telemetry.lock() {
+                t.last_error = Some("Cannot start capture thread".into());
+            }
+        }
         Self {
+            worker,
             config,
             latest_jpeg,
             latest_preview,
@@ -194,18 +233,44 @@ impl ScreenCaptureService {
     }
 
     /// Coalesce requests and sample *after* the request, even while minimized.
+    pub(crate) fn read_cursor_region(&self) -> Option<std::sync::mpsc::Receiver<Vec<u8>>> {
+        let mut pt = windows::Win32::Foundation::POINT::default();
+        unsafe { windows::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut pt) }.ok()?;
+        let geometry = crate::protocol::desktop_geometry();
+        let (reply, rx) = std::sync::mpsc::sync_channel(1);
+        *self.config.region.lock().ok()? = Some(RegionRequest {
+            local: (pt.x - geometry.0, pt.y - geometry.1),
+            geometry,
+            reply,
+        });
+        self.request_fresh_frame();
+        Some(rx)
+    }
+
     pub fn request_fresh_frame(&self) {
         self.config.force_frame.store(true, Ordering::Release);
         self.wake_worker();
     }
 
     pub fn latest_jpeg(&self) -> Option<CapturedFrame> {
-        self.latest_jpeg.lock().ok()?.clone()
+        self.latest_jpeg
+            .lock()
+            .ok()?
+            .clone()
+            .filter(|f| f.captured_at.elapsed() < Duration::from_secs(3))
+    }
+
+    pub fn request_detail(&self, point: Option<(f32, f32, usize, usize)>) {
+        if let Ok(mut p) = self.config.detail.lock() {
+            *p = point;
+        }
     }
 
     pub fn take_preview_if_newer(&self, last_seq: u64) -> Option<PreviewFrame> {
         let mut slot = self.latest_preview.lock().ok()?;
-        if slot.as_ref()?.seq <= last_seq {
+        if slot.as_ref()?.captured_at.elapsed() > Duration::from_secs(1)
+            || slot.as_ref()?.seq <= last_seq
+        {
             return None;
         }
         // Count only frames handed to the UI, never overwritten frames.
@@ -242,8 +307,8 @@ impl ScreenCaptureService {
 
     pub fn screen_size(&self) -> (i32, i32) {
         unsafe {
-            let w = GetSystemMetrics(SM_CXSCREEN).max(1);
-            let h = GetSystemMetrics(SM_CYSCREEN).max(1);
+            let w = GetSystemMetrics(SM_CXVIRTUALSCREEN).max(1);
+            let h = GetSystemMetrics(SM_CYVIRTUALSCREEN).max(1);
             (w, h)
         }
     }
@@ -253,10 +318,15 @@ impl Drop for ScreenCaptureService {
     fn drop(&mut self) {
         self.stop_flag.store(true, Ordering::SeqCst);
         self.wake_worker();
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
     }
 }
 
 struct JpegJob {
+    captured_at: Instant,
+    generation: (Arc<AtomicU64>, u64),
     rgb: Vec<u8>,
     width: usize,
     height: usize,
@@ -278,7 +348,9 @@ fn jpeg_worker(
         let kb = jpeg.len() as f32 / 1024.0;
         let seq = seq_counter.fetch_add(1, Ordering::Relaxed) + 1;
         if let Ok(mut frame) = latest.lock() {
+            if job.generation.0.load(Ordering::Acquire)!=job.generation.1 {continue}
             *frame = Some(CapturedFrame {
+                captured_at: job.captured_at,
                 seq,
                 jpeg_bytes: Arc::new(jpeg),
                 width: job.width as u32,
@@ -317,10 +389,17 @@ fn capture_loop(
     // so a busy machine can drop a sample instead of delaying the screen feed.
     let (jobs, inbox) = std::sync::mpsc::sync_channel::<JpegJob>(1);
     let jpeg_stats = Arc::clone(&telemetry);
-    let _encoder = thread::Builder::new()
+    let output = latest_jpeg.clone();
+    let generation = Arc::new(AtomicU64::new(0));
+    let Ok(encoder) = thread::Builder::new()
         .name("quickshot-jpeg".into())
-        .spawn(move || jpeg_worker(inbox, latest_jpeg, jpeg_stats, seq_counter))
-        .expect("start JPEG encoder");
+        .spawn(move || jpeg_worker(inbox, output, jpeg_stats, seq_counter))
+    else {
+        if let Ok(mut t) = telemetry.lock() {
+            t.last_error = Some("Cannot start JPEG encoder".into());
+        }
+        return;
+    };
     let mut last_encoded = 0;
 
     while !stop_flag.load(Ordering::Relaxed) {
@@ -354,15 +433,37 @@ fn capture_loop(
         let preview = config.preview_enabled.load(Ordering::Relaxed);
 
         let fresh = config.force_frame.swap(false, Ordering::AcqRel);
-        match capture_primary_bgra(&mut surface) {
+        let region = config.region.lock().ok().and_then(|mut r| r.take());
+        match capture_desktop_bgra(&mut surface) {
             Ok((bgra, sw, sh)) => {
+                if let Some(request) = region {
+                    request.complete(bgra, sw, sh);
+                }
                 stat_captures += 1;
                 if preview && config.preview_enabled.load(Ordering::Relaxed) {
                     let image = preview_image(bgra, sw, sh);
+                    // Optional native-resolution loupe stays local, never enters the JPEG queue.
+                    let detail = config.detail.lock().ok().and_then(|p| *p).map(|(u, v, max_w, max_h)| {
+                        let (w, h) = (sw.min(max_w.clamp(1,320)), sh.min(max_h.clamp(1,180)));
+                        let x = ((sw as f32 * u) as usize).saturating_sub(w / 2).min(sw - w);
+                        let y = ((sh as f32 * v) as usize).saturating_sub(h / 2).min(sh - h);
+                        let mut pixels = Vec::with_capacity(w * h);
+                        for row in y..y + h {
+                            let i = (row * sw + x) * 4;
+                            pixels.extend(
+                                bgra[i..i + w * 4]
+                                    .chunks_exact(4)
+                                    .map(|p| egui::Color32::from_rgb(p[2], p[1], p[0])),
+                            );
+                        }
+                        egui::ColorImage { size: [w, h], pixels }
+                    });
                     if let Ok(mut slot) = latest_preview.lock() {
                         if config.preview_enabled.load(Ordering::Relaxed) {
                             preview_seq += 1;
                             *slot = Some(PreviewFrame {
+                                captured_at: loop_start,
+                                detail,
                                 seq: preview_seq,
                                 image,
                             });
@@ -406,6 +507,8 @@ fn capture_loop(
                         let (rw, rh, rgb) = downscale_bgra_to_rgb(bgra, sw, sh, max_edge);
                         if jobs
                             .try_send(JpegJob {
+                                captured_at: loop_start,
+                                generation: (generation.clone(), generation.load(Ordering::Acquire)),
                                 rgb,
                                 width: rw,
                                 height: rh,
@@ -443,6 +546,16 @@ fn capture_loop(
                     config.force_frame.store(true, Ordering::Release);
                 }
                 surface = None;
+                generation.fetch_add(1, Ordering::AcqRel);
+                if let Ok(mut slot) = latest_jpeg.lock() {
+                    *slot = None;
+                }
+                if let Ok(mut slot) = latest_preview.lock() {
+                    *slot = None;
+                }
+                if let Some(ctx) = config.preview_repaint.get() {
+                    ctx.request_repaint();
+                }
                 if let Ok(mut t) = telemetry.lock() {
                     t.last_error = Some(err);
                     t.preview_fps = 0.0;
@@ -473,6 +586,8 @@ fn capture_loop(
             preview_tick = Instant::now();
         }
     }
+    drop(jobs);
+    let _ = encoder.join();
 }
 
 // Retain a top-down 32-bit DIB on the capture thread. BitBlt writes directly
@@ -536,17 +651,8 @@ impl ScreenDib {
             if screen.is_invalid() {
                 return Err("GetDC returned invalid handle".into());
             }
-            let blt = BitBlt(
-                self.dc,
-                0,
-                0,
-                self.width,
-                self.height,
-                screen,
-                0,
-                0,
-                SRCCOPY,
-            );
+            let (ox, oy) = crate::protocol::desktop_origin();
+            let blt = BitBlt(self.dc, 0, 0, self.width, self.height, screen, ox, oy, SRCCOPY);
             let flushed = GdiFlush().as_bool();
             let _ = ReleaseDC(None, screen);
             if blt.is_err() || !flushed {
@@ -571,9 +677,108 @@ impl Drop for ScreenDib {
     }
 }
 
-fn capture_primary_bgra(surface: &mut Option<ScreenDib>) -> Result<(&[u8], usize, usize), String> {
-    let w = unsafe { GetSystemMetrics(SM_CXSCREEN) };
-    let h = unsafe { GetSystemMetrics(SM_CYSCREEN) };
+#[derive(Debug, Clone)]
+pub struct CropSnapshot {
+    pub width: usize,
+    pub height: usize,
+    pub pixels: Vec<u8>,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct CropDiff {
+    pub changed_pixels: usize,
+    pub total_pixels: usize,
+    pub changed_ratio: f32,
+    pub visually_changed: bool,
+}
+
+/// Captures a small BGRA crop centered around screen point `(center_x, center_y)`.
+pub fn capture_region_bgra(
+    center_x: i32,
+    center_y: i32,
+    half_extent: i32,
+) -> Result<CropSnapshot, String> {
+    let half = half_extent.clamp(8, 160);
+    let (ox, oy) = crate::protocol::desktop_origin();
+    let (sw, sh) = unsafe {
+        (
+            GetSystemMetrics(SM_CXVIRTUALSCREEN).max(1),
+            GetSystemMetrics(SM_CYVIRTUALSCREEN).max(1),
+        )
+    };
+    let left = (center_x - half).clamp(ox, ox + sw - 1);
+    let top = (center_y - half).clamp(oy, oy + sh - 1);
+    let right = (center_x + half).clamp(left + 1, ox + sw);
+    let bottom = (center_y + half).clamp(top + 1, oy + sh);
+    let width = right - left;
+    let height = bottom - top;
+    let dib = ScreenDib::new(width, height)?;
+    let byte_len = (width as usize) * (height as usize) * 4;
+    unsafe {
+        let screen = GetDC(None);
+        if screen.is_invalid() {
+            return Err("GetDC returned invalid handle".into());
+        }
+        let blt = BitBlt(dib.dc, 0, 0, width, height, screen, left, top, SRCCOPY);
+        let flushed = GdiFlush().as_bool();
+        let _ = ReleaseDC(None, screen);
+        if blt.is_err() || !flushed {
+            return Err("Crop capture BitBlt failed".into());
+        }
+        let pixels = std::slice::from_raw_parts(dib.bits, byte_len).to_vec();
+        Ok(CropSnapshot {
+            width: width as usize,
+            height: height as usize,
+            pixels,
+        })
+    }
+}
+
+/// Compares two same-sized BGRA crop snapshots to report whether the target region visibly changed.
+pub fn compare_crops(before: &CropSnapshot, after: &CropSnapshot) -> CropDiff {
+    const CHANNEL_DELTA_THRESHOLD: i32 = 16;
+    const CHANGED_RATIO_THRESHOLD: f32 = 0.015;
+    if before.width == 0
+        || before.height == 0
+        || before.width != after.width
+        || before.height != after.height
+        || before.pixels.len() != after.pixels.len()
+        || before.pixels.len() < before.width * before.height * 4
+    {
+        return CropDiff {
+            changed_pixels: 0,
+            total_pixels: 0,
+            changed_ratio: 0.0,
+            visually_changed: false,
+        };
+    }
+    let total_pixels = before.width * before.height;
+    let mut changed_pixels = 0usize;
+    for (a, b) in before
+        .pixels
+        .chunks_exact(4)
+        .zip(after.pixels.chunks_exact(4))
+        .take(total_pixels)
+    {
+        let db = (a[0] as i32 - b[0] as i32).abs();
+        let dg = (a[1] as i32 - b[1] as i32).abs();
+        let dr = (a[2] as i32 - b[2] as i32).abs();
+        if db.max(dg).max(dr) >= CHANNEL_DELTA_THRESHOLD {
+            changed_pixels += 1;
+        }
+    }
+    let changed_ratio = changed_pixels as f32 / total_pixels as f32;
+    CropDiff {
+        changed_pixels,
+        total_pixels,
+        changed_ratio,
+        visually_changed: changed_ratio >= CHANGED_RATIO_THRESHOLD,
+    }
+}
+
+fn capture_desktop_bgra(surface: &mut Option<ScreenDib>) -> Result<(&[u8], usize, usize), String> {
+    let w = unsafe { GetSystemMetrics(SM_CXVIRTUALSCREEN) };
+    let h = unsafe { GetSystemMetrics(SM_CYVIRTUALSCREEN) };
     if w <= 0 || h <= 0 {
         return Err("Invalid screen dimensions".into());
     }
@@ -581,6 +786,15 @@ fn capture_primary_bgra(surface: &mut Option<ScreenDib>) -> Result<(&[u8], usize
         *surface = Some(ScreenDib::new(w, h)?);
     }
     surface.as_mut().unwrap().read()
+}
+
+/// The frame stays in the worker and is dropped immediately after the local check.
+pub(crate) fn with_desktop_pixels<T>(
+    check: impl FnOnce(&[u8], usize, usize) -> Result<T, String>,
+) -> Result<T, String> {
+    let mut surface = None;
+    let (bgra, w, h) = capture_desktop_bgra(&mut surface)?;
+    check(bgra, w, h)
 }
 
 fn compute_diff_pct(bgra: &[u8], w: usize, h: usize, prev: &mut Vec<u8>) -> f32 {
@@ -625,18 +839,18 @@ fn downscale_bgra_to_rgb(
     let (dw_u32, dh_u32) = scale_to_even_max_edge(sw as u32, sh as u32, max_edge);
     let dw = dw_u32 as usize;
     let dh = dh_u32 as usize;
-    let mut rgb = vec![0u8; dw * dh * 3];
-    for dy in 0..dh {
-        let sy = (dy * sh) / dh;
-        let row_off = sy * sw;
-        for dx in 0..dw {
-            let sx = (dx * sw) / dw;
-            let src = (row_off + sx) * 4;
-            let dst = (dy * dw + dx) * 3;
-            rgb[dst] = bgra[src + 2];
-            rgb[dst + 1] = bgra[src + 1];
-            rgb[dst + 2] = bgra[src];
-        }
+    let mut rgb = Vec::with_capacity(dw * dh * 3);
+    let scaled;
+    let pixels = if (sw, sh) == (dw, dh) {
+        bgra
+    } else {
+        let raw = image::ImageBuffer::<image::Rgba<u8>, _>::from_raw(sw as u32, sh as u32, bgra)
+            .expect("complete 32-bit screen buffer");
+        scaled = image::imageops::thumbnail(&raw, dw_u32, dh_u32);
+        scaled.as_raw().as_slice()
+    };
+    for p in pixels.chunks_exact(4) {
+        rgb.extend_from_slice(&[p[2], p[1], p[0]]);
     }
     (dw, dh, rgb)
 }
@@ -732,6 +946,8 @@ mod jpeg_tests {
             last_error: None,
         }));
         tx.send(JpegJob {
+            captured_at: Instant::now(),
+            generation: (Arc::new(AtomicU64::new(0)), 0),
             rgb: vec![129; 16 * 10 * 3],
             width: 16,
             height: 10,
@@ -752,5 +968,45 @@ mod jpeg_tests {
         let decoded = image::load_from_memory(&frame.jpeg_bytes).unwrap();
         assert_eq!((decoded.width(), decoded.height()), (16, 10));
         assert_eq!(stats.lock().unwrap().frames_sent, 1);
+    }
+
+    #[test]
+    fn compare_crops_reports_unchanged_changed_and_mismatch() {
+        let base = CropSnapshot {
+            width: 10,
+            height: 10,
+            pixels: vec![40u8; 10 * 10 * 4],
+        };
+        let same = base.clone();
+        let d_same = compare_crops(&base, &same);
+        assert_eq!(d_same.total_pixels, 100);
+        assert_eq!(d_same.changed_pixels, 0);
+        assert!(!d_same.visually_changed);
+
+        // Single pixel change (1% < 1.5% threshold) -> unchanged
+        let mut tiny = base.clone();
+        tiny.pixels[0] = 200;
+        let d_tiny = compare_crops(&base, &tiny);
+        assert_eq!(d_tiny.changed_pixels, 1);
+        assert!(!d_tiny.visually_changed);
+
+        // 5 pixels changed (5% >= 1.5% threshold) -> visually changed
+        let mut changed = base.clone();
+        for p in 0..5 {
+            changed.pixels[p * 4] = 220;
+        }
+        let d_changed = compare_crops(&base, &changed);
+        assert_eq!(d_changed.changed_pixels, 5);
+        assert!(d_changed.visually_changed);
+
+        // Mismatched dimensions -> safe zero diff
+        let small = CropSnapshot {
+            width: 4,
+            height: 4,
+            pixels: vec![0u8; 4 * 4 * 4],
+        };
+        let d_mis = compare_crops(&base, &small);
+        assert_eq!(d_mis.total_pixels, 0);
+        assert!(!d_mis.visually_changed);
     }
 }

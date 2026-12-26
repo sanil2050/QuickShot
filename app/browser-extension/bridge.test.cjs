@@ -51,9 +51,9 @@ function tab(origin = "https://gemini.google.com") {
 
 test("auth first, then only new, complete assistant actions, in order", () => {
   const t = tab();
-  const old = '[SKYDIVE:{"action":"stop"}]';
-  const tag = '[SKYDIVE:{"action":"clear_overlay"}]';
-  const batch = '[SKYDIVE:{"action":"batch_actions","actions":[{"action":"click_target","name":"Search"},{"action":"type_text","text":"}]"}]}]';
+  const old = '[QUICKSHOT:{"action":"stop"}]';
+  const tag = '[QUICKSHOT:{"action":"clear_overlay"}]';
+  const batch = '[QUICKSHOT:{"action":"batch_actions","actions":[{"action":"click_target","name":"Search"},{"action":"type_text","text":"}]"}]}]';
   const response = {innerText: old, closest: () => false};
   t.responses.push(response, {innerText: "", closest: () => true});
   t.pair();
@@ -64,7 +64,7 @@ test("auth first, then only new, complete assistant actions, in order", () => {
   assert.deepEqual(t.sent, [{type:"auth",token}]);
   ws.onmessage({data:'{"type":"hello","control_mode":"Guide only"}'});
   response.innerText = old + tag.slice(0, -1);
-  t.responses[1].innerText = '[SKYDIVE:{"action":"inspect_ui"}]';
+  t.responses[1].innerText = '[QUICKSHOT:{"action":"inspect_ui"}]';
   t.scan();
   assert.equal(t.sent.length, 1);
   response.innerText = old + tag + batch;

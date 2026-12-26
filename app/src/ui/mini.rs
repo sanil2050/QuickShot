@@ -18,6 +18,45 @@ use windows::Win32::{
     },
 };
 
+// Only an active action may move our own mini bar. Never move an approval
+// dialog, another process's window or the user's intended target.
+static MOVABLE_PILL: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+
+pub(super) fn movable_pill(hwnd: isize) {
+    MOVABLE_PILL.store(hwnd, std::sync::atomic::Ordering::Release);
+}
+
+pub(crate) fn uncover_point(root: HWND, point: POINT) -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetWindowThreadProcessId, SetWindowPos, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER,
+    };
+    let is_pill = || !root.0.is_null()
+        && root.0 as isize == MOVABLE_PILL.load(std::sync::atomic::Ordering::Acquire);
+    if !is_pill() { return false; }
+    let mut monitor = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+    let mut rect = RECT::default();
+    unsafe {
+        let mut pid = 0;
+        GetWindowThreadProcessId(root, Some(&mut pid));
+        if pid != std::process::id() || GetWindowRect(root,&mut rect).is_err()
+            || !GetMonitorInfoW(MonitorFromWindow(root, MONITOR_DEFAULTTONEAREST), &mut monitor).as_bool() {
+            return false;
+        }
+        let h = rect.bottom - rect.top;
+        let w = rect.right - rect.left;
+        if h < 1 || w < 4*h { return false; }
+        let area = monitor.rcWork;
+        let dest = if point.y < area.top + (area.bottom-area.top)/2 {
+            area.bottom - h - 12
+        } else {area.top + 12};
+        if dest < area.top || dest+h > area.bottom || (dest..dest+h).contains(&point.y) || !is_pill() {
+            return false;
+        }
+        SetWindowPos(root,None,rect.left,dest,0,0,
+            SWP_ASYNCWINDOWPOS | SWP_NOACTIVATE | SWP_NOSIZE | SWP_NOZORDER).is_ok()
+    }
+}
+
 const MINI_W: f32 = 372.;
 const MINI_H: f32 = 58.;
 const SUBCLASS_ID: usize = 1;
@@ -346,6 +385,7 @@ pub(super) struct MiniWindow {
     last_position: Option<POINT>,
     region_size: (i32, i32),
     gradient_tex: Option<egui::TextureHandle>,
+    gradient_key: (usize, usize, u64),
 }
 
 impl MiniWindow {
@@ -395,9 +435,12 @@ impl QuickShotApp {
             length: size_of::<WINDOWPLACEMENT>() as u32,
             ..Default::default()
         };
-        self.mini.placement = unsafe { GetWindowPlacement(hwnd, &mut placement) }
-            .ok()
-            .map(|_| placement);
+        self.mini.placement = unsafe { GetWindowPlacement(hwnd, &mut placement) }.ok().map(|_| {
+            if matches!(placement.showCmd, 2 | 6 | 7 | 11) {
+                placement.showCmd = if placement.flags.0 & 2 != 0 { 3 } else { 1 };
+            }
+            placement
+        });
         self.mini_pill = true;
         self.capture.set_preview_enabled(false);
         ctx.send_viewport_cmd(Cmd::Maximized(false));
@@ -429,7 +472,7 @@ impl QuickShotApp {
         }
         self.mini.region_size = (0, 0);
         self.mini_pill = false;
-        ctx.send_viewport_cmd(Cmd::WindowLevel(WindowLevel::Normal));
+        ctx.send_viewport_cmd(Cmd::WindowLevel(if self.pending_approval.is_some() {WindowLevel::AlwaysOnTop} else {WindowLevel::Normal}));
         ctx.send_viewport_cmd(Cmd::Resizable(true));
         ctx.send_viewport_cmd(Cmd::Decorations(true));
         ctx.send_viewport_cmd(Cmd::MinInnerSize(vec2(420., 64.)));
@@ -473,30 +516,39 @@ impl QuickShotApp {
             }
         }
 
-        let phase = (self.opened_at.elapsed().as_secs_f32() * 0.14).rem_euclid(1.0);
-        let grad_img = build_gradient_bar_image(MINI_W as usize, MINI_H as usize, phase);
+        let dpi = ctx.pixels_per_point().clamp(0.75, 4.);
+        let key = (
+            (MINI_W * dpi).round() as usize,
+            (MINI_H * dpi).round() as usize,
+            self.opened_at.elapsed().as_millis() as u64 / 100,
+        );
         let bg_tex = match &mut self.mini.gradient_tex {
-            Some(tex) => {
-                tex.set(grad_img, egui::TextureOptions::LINEAR);
-                tex.clone()
-            }
-            None => {
-                let tex = ctx.load_texture(
-                    "quickshot_mini_gradient",
-                    grad_img,
-                    egui::TextureOptions::LINEAR,
-                );
-                self.mini.gradient_tex = Some(tex.clone());
-                tex
+            Some(tex) if self.mini.gradient_key == key => tex.clone(),
+            slot => {
+                let image =
+                    build_gradient_bar_image(key.0, key.1, (key.2 as f32 * 0.014).rem_euclid(1.));
+                self.mini.gradient_key = key;
+                if let Some(tex) = slot {
+                    tex.set(image, egui::TextureOptions::LINEAR);
+                    tex.clone()
+                } else {
+                    let tex =
+                        ctx.load_texture("quickshot_mini_gradient", image, egui::TextureOptions::LINEAR);
+                    *slot = Some(tex.clone());
+                    tex
+                }
             }
         };
-        ctx.request_repaint_after(Duration::from_millis(33));
+        ctx.request_repaint_after(Duration::from_millis(100));
 
         egui::CentralPanel::default()
             .frame(egui::Frame::none().fill(Color32::from_rgb(66, 132, 174)))
             .show(ctx, |ui| {
                 let area = ui.max_rect();
-                let busy = self.is_busy();
+                let busy = self.is_busy()
+                    || self.mic.is_active()
+                    || self.talking
+                    || self.session_state == SessionState::Live;
                 let mic_active = self.mic.is_active() || self.talking;
                 let layout = compute_mini_layout(area, busy);
                 let input_id = ui.id().with("mini_control_input");
@@ -539,6 +591,7 @@ impl QuickShotApp {
                 }
 
                 // Centered "Control computer" command input
+                let needs_profile = self.needs_profile();
                 let text_resp = ui.put(
                     layout.text_rect,
                     egui::TextEdit::singleline(&mut self.command_input)
@@ -548,7 +601,7 @@ impl QuickShotApp {
                         .font(egui::FontId::proportional(18.0))
                         .text_color(BAR_TEXT_FG)
                         .hint_text(
-                            RichText::new("Control computer")
+                            RichText::new(if needs_profile { "Choose Chrome profile, then retry" } else { "Control computer" })
                                 .color(BAR_PLACEHOLDER_FG)
                                 .size(18.0),
                         )
@@ -557,6 +610,7 @@ impl QuickShotApp {
                         .horizontal_align(egui::Align::Center)
                         .vertical_align(egui::Align::Center),
                 );
+                ui.ctx().accesskit_node_builder(text_resp.id, |node| node.set_name("Control computer command input"));
                 if text_resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                     self.submit_command_text(true);
                 }

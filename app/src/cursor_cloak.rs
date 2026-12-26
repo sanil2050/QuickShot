@@ -34,8 +34,12 @@ const SYSTEM_CURSOR_IDS: [u32; 14] = [
 ];
 
 static OS_CURSOR_CLOAKED: AtomicBool = AtomicBool::new(false);
+// Separate from the overlay's consumable mouse event. Only a successful Windows
+// restore may clear a pending restore request.
+static RESTORE_REQUESTED: AtomicBool = AtomicBool::new(false);
 static PHYSICAL_MOUSE_TOUCHED: AtomicBool = AtomicBool::new(false);
-static WATCHDOG_SPAWNED: AtomicBool = AtomicBool::new(false);
+static OVERLAY_READY: AtomicBool = AtomicBool::new(false);
+static WATCHDOG_ALIVE: AtomicBool = AtomicBool::new(false);
 static UNCLOAK_THREAD: OnceLock<Thread> = OnceLock::new();
 static CLOAK_LOCK: Mutex<()> = Mutex::new(());
 
@@ -69,55 +73,53 @@ pub fn run_watchdog_for_parent(parent_pid: u32) {
             let _ = WaitForSingleObject(handle, INFINITE);
             let _ = CloseHandle(handle);
         }
-        let _ = SystemParametersInfoW(
-            SPI_SETCURSORS,
-            0,
-            None,
-            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
-        );
+        for _ in 0..5 {
+            if reload_scheme() { break; }
+            thread::sleep(std::time::Duration::from_millis(100));
+        }
     }
 }
 
-fn ensure_uncloak_worker() {
-    let _ = UNCLOAK_THREAD.get_or_init(|| {
-        let handle = thread::Builder::new()
-            .name("skydive-cursor-uncloak".into())
-            .spawn(|| loop {
-                thread::park();
-                if PHYSICAL_MOUSE_TOUCHED.load(Ordering::Acquire)
-                    && OS_CURSOR_CLOAKED.load(Ordering::Acquire)
-                {
-                    restore_os_cursor_sync();
-                }
-            })
-            .expect("spawn cursor uncloak worker");
-        handle.thread().clone()
-    });
+fn reload_scheme() -> bool {
+    unsafe {
+        SystemParametersInfoW(SPI_SETCURSORS, 0, None,
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0)).is_ok()
+    }
 }
 
-fn ensure_crash_watchdog_spawned() {
-    if WATCHDOG_SPAWNED.swap(true, Ordering::SeqCst) {
-        return;
-    }
-    if let Ok(exe) = std::env::current_exe() {
-        let pid = std::process::id().to_string();
-        let _ = Command::new(exe)
-            .args(["--cursor-watchdog", &pid])
-            .creation_flags(CREATE_NO_WINDOW)
-            .spawn();
-    }
+pub fn overlay_ready(ready:bool) {
+    OVERLAY_READY.store(ready,Ordering::Release);
+    if !ready { restore_os_cursor_sync(); return; }
+    if cfg!(test) || UNCLOAK_THREAD.get().is_some(){return}
+    if let Ok(handle)=thread::Builder::new().name("quickshot-cursor-guard".into()).spawn(|| {
+        let mut child: Option<std::process::Child>=None;
+        loop {
+            if RESTORE_REQUESTED.load(Ordering::Acquire) {restore_os_cursor_sync();}
+            if !matches!(child.as_mut().map(|c|c.try_wait()),Some(Ok(None))){
+                WATCHDOG_ALIVE.store(false,Ordering::Release);
+                restore_os_cursor_sync();
+                child=std::env::current_exe().ok().and_then(|exe| Command::new(exe)
+                    .args(["--cursor-watchdog",&std::process::id().to_string()])
+                    .creation_flags(CREATE_NO_WINDOW).spawn().ok());
+            } else {WATCHDOG_ALIVE.store(true,Ordering::Release);}
+            let ms=if RESTORE_REQUESTED.load(Ordering::Acquire){80}else if child.is_none(){1500}else{250};
+            thread::park_timeout(std::time::Duration::from_millis(ms));
+        }
+    }) {let _=UNCLOAK_THREAD.set(handle.thread().clone());}
 }
 
 /// Replaces the 14 standard Windows hardware cursors with a transparent 32×32 cursor
 /// in session memory (never writes to the Registry).
 pub fn cloak_os_cursor() {
-    ensure_uncloak_worker();
-    ensure_crash_watchdog_spawned();
-
-    let Ok(_guard) = CLOAK_LOCK.lock() else {
-        return;
-    };
-    if OS_CURSOR_CLOAKED.load(Ordering::Acquire) {
+    if !OVERLAY_READY.load(Ordering::Acquire){return}
+    let _guard = CLOAK_LOCK.lock().unwrap_or_else(|e|e.into_inner());
+    if OS_CURSOR_CLOAKED.load(Ordering::Acquire)
+        || RESTORE_REQUESTED.load(Ordering::Acquire)
+        || PHYSICAL_MOUSE_TOUCHED.load(Ordering::Acquire)
+        || crate::safety::is_takeover_triggered()
+        || !OVERLAY_READY.load(Ordering::Acquire)
+        || !WATCHDOG_ALIVE.load(Ordering::Acquire)
+    {
         return;
     }
 
@@ -127,8 +129,16 @@ pub fn cloak_os_cursor() {
 
     unsafe {
         let hinst = GetModuleHandleW(None).unwrap_or_default();
+        // Publish before the first replacement so the hook can request restoration
+        // even while this thread is still installing the transparent handles.
+        OS_CURSOR_CLOAKED.store(true, Ordering::Release);
         let mut any_set = false;
         for &id in &SYSTEM_CURSOR_IDS {
+            if RESTORE_REQUESTED.load(Ordering::Acquire) || PHYSICAL_MOUSE_TOUCHED.load(Ordering::Acquire)
+                || !OVERLAY_READY.load(Ordering::Acquire) || crate::safety::is_takeover_triggered() {
+                request_restore();
+                break;
+            }
             if let Ok(hcur) = CreateCursor(
                 hinst,
                 0,
@@ -146,32 +156,28 @@ pub fn cloak_os_cursor() {
                 }
             }
         }
-        if any_set {
-            OS_CURSOR_CLOAKED.store(true, Ordering::Release);
+        if !any_set {
+            OS_CURSOR_CLOAKED.store(false, Ordering::Release);
         }
     }
 }
 
-/// Immediately reloads the user's real Windows system cursors if currently cloaked.
+fn request_restore() {
+    RESTORE_REQUESTED.store(true, Ordering::Release);
+    if let Some(worker) = UNCLOAK_THREAD.get() { worker.unpark(); }
+}
+
 pub fn restore_os_cursor_sync() {
-    if !OS_CURSOR_CLOAKED.load(Ordering::Acquire) {
+    let _guard = CLOAK_LOCK.lock().unwrap_or_else(|e|e.into_inner());
+    if OS_CURSOR_CLOAKED.load(Ordering::Acquire) && !reload_scheme() {
+        request_restore();
         return;
     }
-    let Ok(_guard) = CLOAK_LOCK.lock() else {
-        return;
-    };
-    if OS_CURSOR_CLOAKED.swap(false, Ordering::AcqRel) {
-        unsafe {
-            let _ = SystemParametersInfoW(
-                SPI_SETCURSORS,
-                0,
-                None,
-                SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
-            );
-        }
-    }
+    OS_CURSOR_CLOAKED.store(false, Ordering::Release);
+    RESTORE_REQUESTED.store(false, Ordering::Release);
 }
 
+#[cfg(test)]
 /// Clears the latched physical-mouse-touched flag right when an AI cursor session begins.
 pub fn clear_physical_mouse_touched() {
     PHYSICAL_MOUSE_TOUCHED.store(false, Ordering::Release);
@@ -183,13 +189,11 @@ pub fn take_physical_mouse_touched() -> bool {
 }
 
 /// Lock-free notification invoked from `WH_MOUSE_LL` / Double-Escape hooks.
-/// Wakes the dedicated uncloak thread immediately so the OS cursor reappears in <2 ms.
+/// Wake the restore thread without waiting on Windows in the hook.
 pub fn notify_physical_mouse_input() {
     PHYSICAL_MOUSE_TOUCHED.store(true, Ordering::Release);
     if OS_CURSOR_CLOAKED.load(Ordering::Acquire) {
-        if let Some(th) = UNCLOAK_THREAD.get() {
-            th.unpark();
-        }
+        request_restore();
     }
 }
 

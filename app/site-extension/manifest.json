@@ -1,0 +1,15 @@
+{
+  "manifest_version": 3,
+  "name": "QuickShot Site Access",
+  "version": "1.0.0",
+  "permissions": [
+    "activeTab",
+    "scripting"
+  ],
+  "action": {
+    "default_popup": "pair.html"
+  },
+  "background": {
+    "service_worker": "worker.js"
+  }
+}

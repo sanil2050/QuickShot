@@ -11,3 +11,8 @@
 config.json
 .DS_Store
 Thumbs.db
+
+/dist/
+__pycache__/
+*.pyc
+*.pdb

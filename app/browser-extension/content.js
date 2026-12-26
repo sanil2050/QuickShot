@@ -1,6 +1,6 @@
 (function () {
-  if (window.__skydiveExtLoaded) return;
-  window.__skydiveExtLoaded = true;
+  if (window.__quickshotExtLoaded) return;
+  window.__quickshotExtLoaded = true;
 
   let bridge;
   let connected = false;
