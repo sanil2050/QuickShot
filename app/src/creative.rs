@@ -175,6 +175,7 @@ pub fn parse(kind: &str, raw: &str) -> Result<PlanProposal, String> {
             command,
         }],
         rationale,
+        needs_replan: false,
     })
 }
 pub fn validate_goal(goal:&str,plan:PlanProposal)->Result<PlanProposal,String>{

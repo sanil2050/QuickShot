@@ -1,12 +1,12 @@
 # QuickShot
 
-QuickShot is a Windows desktop assistant written in Rust. Use text or voice to navigate apps, inspect controls and annotate the screen. Start in **Guide Only** to see suggestions. Switch to **Act + Guardrails** when you want QuickShot to interact with the foreground window.
+QuickShot is a Windows desktop assistant written in Rust. Use text or voice to navigate apps, inspect controls, run multi-step visual plans, and annotate the screen. Start in **Guide Only** to see visual overlays and suggestions. Switch to **Act + Guardrails** when you want QuickShot to interact with the foreground window under hardware-backed safety controls.
 
-## Download QuickShot V1
+## Download QuickShot
 
-[Windows x64 installer](https://github.com/sanil2050/QuickShot/releases/download/v1.0.0/QuickshotV1.exe) · [Portable ZIP](https://github.com/sanil2050/QuickShot/releases/download/v1.0.0/QuickshotV1-portable-x64.zip) · [SHA-256 checksums](https://github.com/sanil2050/QuickShot/releases/download/v1.0.0/SHA256SUMS.txt)
+Download the latest Windows x64 installer (`QuickShot-1.1.0-Setup.exe`), portable ZIP, and SHA-256 checksums from the **[GitHub Releases](https://github.com/sanil2050/QuickShot/releases)** page.
 
-Close any running copy before installing. The installer runs under your Windows account and does not require administrator access. For the portable version, extract the entire ZIP and run `QuickShot.exe`. Both versions use the same local settings and memory folders. The Windows builds are unsigned.
+Close any running copy before installing. The installer runs under your Windows account (`PrivilegesRequired=lowest`) and does not require administrator access. For the portable build, extract the entire ZIP and run `QuickShot.exe`. Both versions share the same local settings (`%APPDATA%\QuickShot`) and memory (`%LOCALAPPDATA%\QuickShot\Brain`) folders. Windows builds are currently unsigned.
 
 ## Demo Montage
 
@@ -14,40 +14,111 @@ Close any running copy before installing. The installer runs under your Windows 
 
 **[▶ Watch on YouTube](https://youtu.be/Wi-pAqLitR4)** · [Direct MP4 copy](media/QuickShot_Pro_Montage.mp4)
 
-## Getting started
+## What's New in v1.1
 
-1. Focus the application you want to use and open QuickShot. Start with a disposable document.
-2. Try “Open Paint” or “Find Line in the ribbon”. In Act mode, try “Open the View menu then expand Zoom” in an app that exposes those controls.
-3. Use the red Stop button or press Escape twice within one second to interrupt an action. Physical input can also interrupt control.
-4. Check the result line before continuing. A verified window, link or control change only confirms the stated step. Ambiguous controls, custom canvases and dynamically changing websites can require manual help.
+- **Closed-Loop Multimodal Vision-Reason-Act Planner**: `ui/dispatch/plans.rs` and `brain/provider.rs` now send fresh post-action screenshots alongside redacted UI/OCR context across OpenAI, Gemini, Anthropic, Ollama, and Cloudflare Workers AI endpoints — with up to **14 adaptive replans** per goal and automatic built-in Gemini API key fallback via `gemini-2.5-flash` when no custom Brain provider is configured.
+- **Local WinRT OCR Grounding**: Sparse-UIA and custom-rendered applications (CAD tools, Blender, video editors, and creative canvases) now fall back to on-device Windows `Media.Ocr` (`OcrEngine`), exposing `<untrusted_ocr_controls>` with label snapping and hover-free before/after pixel diff verification.
+- **Smarter Window & Control Recovery**: Same-PID multi-window and floating dialog auto-rebind (blocked on browsers and protected apps), automatic promotion of visual clicks to verified UIA controls when an exact match exists, a dead-click circuit breaker that halts repeated unreactive clicks, and `OpaqueCanvas` typing with strict credential/financial window blocks.
+- **Smoother Navigation & Multilingual Support**: Continuous slow scrolling, improved Edge and Chrome New Tab URL handling, Hindi (Devanagari) and Hinglish command normalization in the local router, and a one-click live transcript copy button.
+
+## v1.1 Architecture
+
+```text
+                       +------------------------+
+                       |  Voice / Text Command  |
+                       +-----------+------------+
+                                   |
+                                   v
+                       +------------------------+
+                       |   Local Rust Router    |
+                       +-----------+------------+
+                                   |
+         +-------------------------+-------------------------+
+         |                         |                         |
+         v                         v                         v
++-------------------+   +---------------------+   +------------------------+
+| 1. Simple/Native  |   | 2. Structured Flows |   | 3. Complex/Visual      |
+| Win32 / UIA       |   | Brain Workflows     |   | Gemini Live Voice +    |
+| Excel COM         |   | 69 AgentNet Guides  |   | Vision · Closed-Loop   |
+| Explorer          |   | Site / CDP /        |   | Multimodal Vision-     |
+| Window Fit        |   | Blender Bridges     |   | Reason-Act Planner     |
+|                   |   |                     |   | (up to 14 replans)     |
++---------+---------+   +----------+----------+   +-----------+------------+
+          |                        |                          |
+          +------------------------+--------------------------+
+                                   |
+                                   v
++--------------------------------------------------------------------------+
+| Multi-Layer Perception & Grounding                                       |
+| Windows UIA  ·  Local WinRT OCR  ·  Optional CDP / Site DOM              |
++----------------------------------+---------------------------------------+
+                                   |
+                                   v
++--------------------------------------------------------------------------+
+| Rust Safety Engine                                                       |
+| Window & Snapshot Binding · Guardrails · Approvals · Double-Esc          |
+| Physical Mouse Handoff · Cursor Cloak Watchdog                           |
++----------------------------------+---------------------------------------+
+                                   |
+                                   v
++--------------------------------------------------------------------------+
+| Verified Execution                                                       |
+| Animated Frosted-Glass Pointer · Hover-Free Pixel Diff                   |
++----------------------------------+---------------------------------------+
+                                   |
+                                   v
++--------------------------------------------------------------------------+
+| Result Validation                                                        |
+| Post-Action Screenshot · UIA / COM / DOM / Pixel Proof                   |
++--------------------------------------------------------------------------+
+```
+
+## Documentation
+
+| Guide | What It Covers |
+| --- | --- |
+| **[Architecture](docs/ARCHITECTURE.md)** | System diagrams (Mermaid + ASCII), `app/src/` module map, Vision-Reason-Act loop, perception hierarchy, local IPC (`127.0.0.1:47890`/`47891`), and DPAPI storage. |
+| **[User Guide](docs/USER_GUIDE.md)** | Installation, Gemini Live & Brain Planner setup, Guide Only vs. Act + Guardrails, Double-Esc & mouse handoff, app/browser/Excel/Blender/canvas workflows, encrypted workflows, and troubleshooting. |
+| **[Safety & Security](docs/SAFETY_AND_SECURITY.md)** | Prompt-injection defenses, window & snapshot binding, same-PID modal scoping, sensitive action guardrails, `Checked`/`Unverified`/`Blocked` states, dead-click breaker, cursor cloak watchdog, and `WDA_EXCLUDEFROMCAPTURE`. |
+| **[Changelog](docs/CHANGELOG.md)** | Public release history across `v1.1.0`, `v1.0.0`, `v1.0.0-beta.2`, and `v1.0.0-beta.1`. |
+
+## Getting Started
+
+1. Focus the application you want to control and launch QuickShot. Start with a disposable document.
+2. Try `"Open Paint"` or `"Find Line in the ribbon"`. In **Act + Guardrails** mode, try `"Open the View menu then expand Zoom"` in an app that exposes those controls, or give a multi-step goal to the Brain planner.
+3. Press **Escape twice within 1 second**, click the red **Stop** button, or move your physical mouse to interrupt control immediately.
+4. Read the verification status (`Checked`, `Unverified`, or `Blocked`) before continuing. Ambiguous controls, custom canvases, and rapidly changing pages may still require manual confirmation.
 
 ## Features
 
-- **Desktop navigation** uses Windows accessibility controls, local command routing and bounded menu and tab sequences. The target is checked between steps.
-- **Browser tasks** include same-tab search, price filters on supported sites, link checks and scrolling until the current page stops growing. Continuous scrolling stops after 45 seconds or 160 steps. Infinite feeds can require another request.
-- **Brain** keeps local task history and reusable methods. The optional planner can propose steps for review. Its suggestions do not override action safeguards.
-- **Creative tools** include handwritten screen notes, animated pointers, Paint strokes and an optional Blender scene bridge.
-- **Excel** supports range selection, table writes and checks against the active workbook. Review the range before approving changes.
+- **Desktop navigation**: Uses Windows UI Automation (UIA), local WinRT OCR fallback for sparse-UIA apps, local command routing (including Hindi/Devanagari and Hinglish normalization), and bounded menu/tab sequences with between-step target checks.
+- **Browser workflows**: Same-tab and New Tab search (Chrome/Edge), price filters on supported stores, link redirect verification, and continuous scrolling (bounded to 45 seconds or 160 steps, with a slow-scroll option).
+- **Brain & Planner**: Keeps local DPAPI-encrypted provider settings, task history, reusable demonstrated workflows, and 69 bundled AgentNet Windows guides. The multimodal planner proposes verifiable steps and adapts across up to 14 replans without overriding built-in safety guardrails.
+- **Creative & 3D tools**: Handwritten animated screen notes (`guide_note`), frosted-glass animated pointers, Paint strokes, custom-canvas OCR clicking, and an optional Blender scene bridge.
+- **Excel COM integration**: Range selection, structured table writes (`fill_table`), and active workbook checks with explicit approval before clearing or cutting ranges.
 
-## Optional connections
+## Optional Connections
 
-Voice and cloud features require configuration. Only share a screen or microphone when you intend to send that content to the selected service. Keep keys in the app and out of source control.
+Voice, vision, and cloud planning features are opt-in. Only share a screen or microphone when you intend to send that content to the configured service, and keep API keys inside the app (stored with Windows DPAPI) — never in source control.
 
-- Configure Gemini Live in the app for voice and screen sessions.
-- For the browser companion, load the included `browser-extension` folder in Chrome or Edge and pair it with QuickShot. Reload the extension and copy the current prompt when upgrading. The local bridge uses ports 47890 and 47891.
-- Load `site-extension` separately for opt-in access to a selected browser tab. Remote debugging is optional.
-- Install `blender-addon/quickshot_scene.py` in Blender and enable the QuickShot scene bridge for sessions that use it.
+- **Gemini Live**: Enter your Gemini API key inside the app for real-time voice + screen sessions. When no separate Brain provider is configured, QuickShot can also reuse this key for multimodal planning via `gemini-2.5-flash`.
+- **Browser Companion (`browser-extension`)**: Load the included `browser-extension` folder in Chrome or Edge and pair it with QuickShot. The loopback-only bridge uses `127.0.0.1:47890` (WebSocket) and `127.0.0.1:47891` (HTTP).
+- **Site Access (`site-extension`)**: Load `site-extension` separately for opt-in DOM inspection on a selected browser tab. Chrome DevTools Protocol (CDP) remote debugging is optional.
+- **Blender Bridge (`blender-addon/quickshot_scene.py`)**: Install and enable the add-on in Blender for scene-level automation sessions.
 
-V1 reads settings from `%APPDATA%\QuickShot` and local memory from `%LOCALAPPDATA%\QuickShot\Brain`. Earlier builds may require re-entering settings. The release includes no personal history, account credentials or saved workflows.
+QuickShot stores general settings in `%APPDATA%\QuickShot\config.json` and Brain memory, workflows, and encrypted provider keys in `%LOCALAPPDATA%\QuickShot\Brain`. Releases ship with no personal history, credentials, or saved workflows.
 
 ## Build (Windows)
 
 ### Prerequisites
+
 - Windows 10 or 11 (x64)
 - Rust toolchain (`rustup` — MSVC or GNU/MinGW target)
-- Optional: a Gemini API key entered directly inside the running app UI (**never commit API keys to git**)
+- Optional: Inno Setup 6 (for building the installer) and Node.js (for JS bridge tests)
+- Optional: a Gemini or Brain provider API key entered inside the running app UI (**never commit API keys to git**)
 
 ### Compile & Run
+
 ```powershell
 cd app
 cargo build --release --locked
@@ -55,13 +126,14 @@ cargo build --release --locked
 ```
 
 ### Tests
+
 ```powershell
 cd app
 cargo test --release --locked -- --test-threads=1
 node --test browser-extension/bridge.test.cjs tests/quickshot-dom.test.cjs tests/site-access.test.cjs
 ```
 
-Use a Windows resource compiler for the application icon and version metadata. For GNU builds use LLVM-MinGW with the self-contained linker option. Compile `packaging/QuickshotV1.iss` with Inno Setup 6 after building the release executable to create the installer in `dist`.
+Use a Windows resource compiler for the application icon and version metadata. For GNU builds, use LLVM-MinGW with the self-contained linker option. After building the release executable, compile `packaging/QuickShot.iss` with Inno Setup 6 to generate `dist/QuickShot-1.1.0-Setup.exe`.
 
 ## License & Attribution
 

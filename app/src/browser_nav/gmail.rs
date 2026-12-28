@@ -17,13 +17,36 @@ pub(crate) fn gmail_slot(u: &Url) -> Option<u8> {
     }
     n.parse().ok()
 }
+fn safe_gmail_fragment(f: &str) -> bool {
+    let f = f.trim();
+    if matches!(
+        f,
+        "inbox"
+            | "all"
+            | "sent"
+            | "starred"
+            | "drafts"
+            | "snoozed"
+            | "imp"
+            | "scheduled"
+            | "spam"
+            | "trash"
+    ) {
+        return true;
+    }
+    for prefix in ["inbox/", "category/", "label/", "search/"] {
+        if let Some(rest) = f.strip_prefix(prefix) {
+            return !rest.is_empty();
+        }
+    }
+    false
+}
 fn verified(u: &Url, slot: Option<u8>) -> bool {
     match slot {
         Some(n) => {
             gmail_slot(u) == Some(n)
                 && u.path() == format!("/mail/u/{n}/")
-                && u.fragment()
-                    .is_some_and(|f| f == "inbox" || f.starts_with("inbox/"))
+                && u.fragment().is_none_or(safe_gmail_fragment)
         }
         None => {
             host(u, "accounts.google.com")
@@ -112,6 +135,30 @@ pub(crate) fn gmail_switch(
 fn inbox_proof() {
     let check = |s: &str, slot| verified(&Url::parse(s).unwrap(), slot);
     assert!(check("https://mail.google.com/mail/u/1/#inbox", Some(1)));
+    assert!(check("https://mail.google.com/mail/u/1/", Some(1)));
+    assert!(check("https://mail.google.com/mail/u/1/#all", Some(1)));
+    assert!(check("https://mail.google.com/mail/u/1/#sent", Some(1)));
+    assert!(check("https://mail.google.com/mail/u/1/#starred", Some(1)));
+    assert!(check("https://mail.google.com/mail/u/1/#drafts", Some(1)));
+    assert!(check("https://mail.google.com/mail/u/1/#snoozed", Some(1)));
+    assert!(check("https://mail.google.com/mail/u/1/#imp", Some(1)));
+    assert!(check("https://mail.google.com/mail/u/1/#scheduled", Some(1)));
+    assert!(check("https://mail.google.com/mail/u/1/#spam", Some(1)));
+    assert!(check("https://mail.google.com/mail/u/1/#trash", Some(1)));
+    assert!(check(
+        "https://mail.google.com/mail/u/1/#category/updates",
+        Some(1)
+    ));
+    assert!(check(
+        "https://mail.google.com/mail/u/1/#label/work",
+        Some(1)
+    ));
+    assert!(check(
+        "https://mail.google.com/mail/u/1/#search/invoice",
+        Some(1)
+    ));
+    assert!(!check("https://mail.google.com/mail/u/1/#settings", Some(1)));
+    assert!(!check("https://mail.google.com/mail/u/1/#label/", Some(1)));
     assert!(!check("https://mail.google.com/mail/u/0/#inbox", Some(1)));
     assert!(!check(
         "https://mail.google.com.evil.invalid/mail/u/1/#inbox",

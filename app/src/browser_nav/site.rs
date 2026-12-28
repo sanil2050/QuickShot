@@ -396,7 +396,7 @@ pub(crate) fn serve(
             Ok(j) => j,
             Err(_) => {
                 if send(&mut ws, json!({"op":"ping"})).is_err()
-                    || !read_with_idle_timeout(&mut ws, &stop, Duration::from_secs(15))
+                    || !read_with_idle_timeout(&mut ws, &stop, Duration::from_secs(3))
                         .is_ok_and(|r| r["pong"] == true)
                 {
                     break;

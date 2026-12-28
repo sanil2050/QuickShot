@@ -301,6 +301,7 @@ pub struct Brain {
     pub(crate) flows: workflow::Studio,
     guides: agentnet::Library,
     cfg: Settings,
+    gemini_fallback_key: String,
     discovery_enabled: bool,
     discovery_job: Option<discovery::Job>,
     raw: String,
@@ -346,6 +347,7 @@ impl Brain {
             sync_note: String::new(),
             sync_job: None,
             cfg,
+            gemini_fallback_key: String::new(),
             discovery_enabled: prefs.discovery.unwrap_or(true),
             discovery_job: None,
             status,
@@ -391,8 +393,36 @@ impl Brain {
     pub fn take_advisory(&mut self) -> Option<String> {
         self.advisory.take()
     }
+    #[allow(dead_code)]
     pub fn is_configured(&self) -> bool {
         self.cfg.is_configured()
+    }
+    pub fn set_gemini_fallback(&mut self, api_key: &str) {
+        wipe(&mut self.gemini_fallback_key);
+        let trimmed = api_key.trim();
+        if !trimmed.is_empty() {
+            self.gemini_fallback_key = trimmed.to_string();
+        }
+    }
+    pub fn is_planner_ready(&self) -> bool {
+        self.cfg.is_configured() || !self.gemini_fallback_key.trim().is_empty()
+    }
+    fn effective_planner_cfg(&self) -> Option<Settings> {
+        if self.cfg.is_configured() {
+            return Some(self.cfg.clone());
+        }
+        let key = self.gemini_fallback_key.trim();
+        if key.is_empty() {
+            return None;
+        }
+        let mut s = Settings::default();
+        s.endpoint =
+            "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent"
+                .into();
+        s.model = "gemini-2.5-flash".into();
+        s.auth = "x-goog-api-key".into();
+        s.key = key.into();
+        Some(s)
     }
     #[allow(dead_code)]
     pub fn pending_plan(&self) -> Option<&crate::inference::PlanProposal> {
@@ -404,12 +434,16 @@ impl Brain {
     /// Request a decoupled multi-step plan from the configured Brain model.
     /// Plans are strictly proposals stored in `pending_plan` and NEVER auto-execute.
     pub fn request_art(&mut self,kind:&str,goal:&str,ctx:&egui::Context)->Result<(),String>{
-        if !self.cfg.is_configured()||self.pending.is_some(){return Err("Check Brain connection or finish the current request.".into())}
+        let Some(cfg) = self.effective_planner_cfg() else {
+            return Err("Check Brain connection or finish the current request.".into());
+        };
+        if self.pending.is_some(){return Err("Check Brain connection or finish the current request.".into())}
         self.art=Some(kind.into());
         self.pending_plan=None;
-        self.spawn_request("plan",crate::creative::prompt(kind,goal),String::new(),ctx);
+        self.spawn_request_with_cfg(cfg,"plan",crate::creative::prompt(kind,goal),String::new(),None,ctx);
         Ok(())
     }
+    #[allow(dead_code)]
     pub fn request_plan(
         &mut self,
         goal: String,
@@ -418,10 +452,21 @@ impl Brain {
         snapshot: Option<String>,
         ctx: &egui::Context,
     ) -> Result<(), String> {
-        if !self.cfg.is_configured() {
-            return Err("Configure a Brain model in Connections before requesting a plan".into());
-        }
-        let goal=memory::redact_text(&goal,400);
+        self.request_plan_with_image(goal, task_state, context, snapshot, None, ctx)
+    }
+    pub fn request_plan_with_image(
+        &mut self,
+        goal: String,
+        task_state: Option<String>,
+        context: String,
+        snapshot: Option<String>,
+        screenshot_b64: Option<String>,
+        ctx: &egui::Context,
+    ) -> Result<(), String> {
+        let Some(cfg) = self.effective_planner_cfg() else {
+            return Err("Configure a Brain model or Gemini API key before requesting a plan".into());
+        };
+        let goal = memory::redact_text(&goal, 400);
         let goal_trimmed = goal.trim();
         if goal_trimmed.is_empty() {
             return Err("Enter a goal for the planner".into());
@@ -435,10 +480,10 @@ impl Brain {
             &context,
             snapshot.as_deref(),
         );
-        self.sub=0;
+        self.sub = 0;
         self.pending_plan = None;
-        self.art=None;
-        self.spawn_request("plan", prompt, String::new(), ctx);
+        self.art = None;
+        self.spawn_request_with_cfg(cfg, "plan", prompt, String::new(), screenshot_b64, ctx);
         Ok(())
     }
     fn build_review_context(&self) -> String {
@@ -454,6 +499,17 @@ impl Brain {
     }
     fn spawn_request(&mut self, which: &str, text: String, context: String, ctx: &egui::Context) {
         let cfg = self.cfg.clone();
+        self.spawn_request_with_cfg(cfg, which, text, context, None, ctx);
+    }
+    fn spawn_request_with_cfg(
+        &mut self,
+        cfg: Settings,
+        which: &str,
+        text: String,
+        context: String,
+        screenshot_b64: Option<String>,
+        ctx: &egui::Context,
+    ) {
         self.allow_suggestion = which == "ask" || which == "review";
         self.pending_is_review = which == "review";
         self.pending_is_plan = which == "plan";
@@ -469,7 +525,7 @@ impl Brain {
         let wake = ctx.clone();
         thread::spawn(move || {
             let r = match which.as_str() {
-                "plan" => cfg.complete(text,false),
+                "plan" => cfg.complete_with_image(text, screenshot_b64, false),
                 "save" => cfg.remember(&text),
                 "find" => cfg.search(&text).map(|s| {
                     if s.is_empty() {
@@ -1072,6 +1128,12 @@ impl Brain {
     }
 }
 
+impl Drop for Brain {
+    fn drop(&mut self) {
+        wipe(&mut self.gemini_fallback_key);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1282,6 +1344,7 @@ mod tests {
             flows: Default::default(),
             guides: Default::default(),
             cfg,
+            gemini_fallback_key: String::new(),
             discovery_enabled: false,
             discovery_job: None,
             status: String::new(),
@@ -1299,6 +1362,7 @@ mod tests {
                     description: "Inspect UI".into(),
                     command: A::InspectUi,
                 }],
+                needs_replan: false,
             }),
             queued_review: Some("older-failure".into()),
             active_goal: None,
@@ -1335,6 +1399,7 @@ mod tests {
             flows: Default::default(),
             guides: Default::default(),
             cfg: Settings::default(),
+            gemini_fallback_key: String::new(),
             discovery_enabled: true,
             discovery_job: None,
             status: String::new(),
@@ -1365,12 +1430,24 @@ mod tests {
         };
         let ctx = egui::Context::default();
         assert!(!b.is_configured());
+        assert!(!b.is_planner_ready());
         assert!(b
             .request_plan("Fill form".into(), None, String::new(), None, &ctx)
             .is_err());
+        b.set_gemini_fallback("test-fallback-key");
+        assert!(!b.is_configured());
+        assert!(b.is_planner_ready());
+        let eff = b.effective_planner_cfg().unwrap();
+        assert_eq!(eff.model, "gemini-2.5-flash");
+        assert_eq!(eff.auth, "x-goog-api-key");
+        assert!(eff.endpoint.ends_with(":generateContent"));
+        b.set_gemini_fallback("");
+        assert!(!b.is_planner_ready());
+
         b.cfg.endpoint = "https://api.example.com/v1/chat/completions".into();
         b.cfg.model = "test-model".into();
         assert!(b.is_configured());
+        assert!(b.is_planner_ready());
         assert!(b
             .request_plan("   ".into(), None, String::new(), None, &ctx)
             .is_err());

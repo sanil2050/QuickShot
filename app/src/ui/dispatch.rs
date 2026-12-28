@@ -9,6 +9,7 @@ use ActionCommand as A;
 
 mod plans;
 mod navigate;
+mod dialog;
 const MAX_STEPS: usize = 8;
 const MAX_QUEUE: usize = 16;
 const MAX_TRACES: usize = 64;
@@ -22,6 +23,8 @@ pub(super) struct Tool {
 }
 
 struct Job {
+    request: Option<String>,
+    new_tab_search: bool,
     physical: bool,
     review_guard: Option<InputGuard>,
     plan_guard: Option<InputGuard>,
@@ -43,6 +46,7 @@ pub(super) enum WorkerEvent {
         did_input: bool,
         lookup_miss: bool,
         picker_focused: bool,
+        consumed_notice: bool,
         dialog: Option<(WindowIdentity, a11y::modal::ModalReport)>,
         target_window: Option<WindowIdentity>,
         trace: TraceTimestamps,
@@ -72,9 +76,12 @@ pub(super) struct Dispatch {
     // Profile selection is a browser state, independent of the input lock.
     profile_pending: bool,
     resumed_at: Option<Instant>,
+    cancelled_at: Option<Instant>,
     failed_lock_reason: Option<String>,
+    failed_lock_at: Option<Instant>,
     failed_target: Option<WindowIdentity>,
     failed_action: Option<String>,
+    last_visual_miss: Option<(String, i32, i32, Instant, u8)>,
     paint_canvas_session: Option<WindowIdentity>,
     plan:Option<plans::Plan>,
     direct_at:Option<Instant>,
@@ -98,9 +105,12 @@ impl Dispatch {
 
     fn reset_after_pause(&mut self, at: Instant) {
         self.resumed_at = Some(at);
+        self.cancelled_at = None;
         self.failed_lock_reason = None;
+        self.failed_lock_at = None;
         self.failed_target = None;
         self.failed_action = None;
+        self.last_visual_miss = None;
         self.paint_canvas_session = None;
         self.task_state.clear();
         self.profile_pending = false;
@@ -168,65 +178,7 @@ pub(crate) struct VisualClickEligibility<'a> {
 }
 
 pub(crate) fn is_sensitive_visual_target(process: &str, window_title: &str, label: &str) -> bool {
-    let proc_lower = process.trim().to_ascii_lowercase();
-    if matches!(
-        proc_lower.as_str(),
-        "credentialuibroker.exe"
-            | "consent.exe"
-            | "logonui.exe"
-            | "lockapp.exe"
-            | "keepass.exe"
-            | "keepassxc.exe"
-            | "1password.exe"
-            | "bitwarden.exe"
-            | "lastpass.exe"
-    ) {
-        return true;
-    }
-    let haystacks = [
-        window_title.to_ascii_lowercase(),
-        label.to_ascii_lowercase(),
-    ];
-    const SENSITIVE_PHRASES: &[&str] = &[
-        "password",
-        "passcode",
-        "passphrase",
-        "pin code",
-        "enter pin",
-        "otp",
-        "2fa",
-        "two-factor",
-        "security key",
-        "credential",
-        "sign in",
-        "sign-in",
-        "log in",
-        "log-in",
-        "unlock",
-        "user account control",
-        "credit card",
-        "card number",
-        "confirm order",
-        "place order",
-        "checkout",
-        "send money",
-        "submit payment",
-        "allow access",
-        "delete",
-        "remove",
-        "transfer",
-        "purchase",
-        "uninstall",
-        "erase",
-        "wipe",
-    ];
-    const SENSITIVE_TOKENS: &[&str] = &["cvv", "cvc", "bank", "pay", "buy", "pin", "payment"];
-    haystacks.iter().any(|h| {
-        SENSITIVE_PHRASES.iter().any(|kw| h.contains(kw))
-            || tokenize_alnum(h)
-                .iter()
-                .any(|tok| SENSITIVE_TOKENS.contains(&tok.as_str()))
-    })
+    crate::safety::targets::visual(process, window_title, label)
 }
 
 fn tokenize_alnum(text: &str) -> Vec<String> {
@@ -237,11 +189,98 @@ fn tokenize_alnum(text: &str) -> Vec<String> {
         .collect()
 }
 
+fn named_in_request(request:Option<&str>,label:&str)->bool{
+    if !has_active_non_negated_request(request){return false}
+    let words=tokenize_alnum(request.unwrap_or_default());
+    let target=tokenize_alnum(label);
+    !target.is_empty() && words.windows(target.len()).any(|part|part==target)
+}
+fn visual_click_grounded(
+    from_ocr: bool,
+    review: bool,
+    bridge: bool,
+    process: &str,
+    title: &str,
+    label: &str,
+    risk_level: RiskLevel,
+    user_request: Option<&str>,
+) -> bool {
+    from_ocr
+        || (!review
+            && !bridge
+            && !native::is_browser_process(process)
+            && risk_level != RiskLevel::HighRisk
+            && !is_sensitive_visual_target(process, title, label)
+            && has_active_non_negated_request(user_request))
+}
+
+fn visual_needs_review(level:RiskLevel,grounded:bool,bridge:bool,review:bool)->bool{
+    !grounded || bridge || review || level==RiskLevel::HighRisk
+}
+
+fn normalize_visual_words(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut prev_space = true;
+    for c in text.chars() {
+        if c.is_alphanumeric() {
+            for lc in c.to_lowercase() {
+                out.push(lc);
+            }
+            prev_space = false;
+        } else if !prev_space {
+            out.push(' ');
+            prev_space = true;
+        }
+    }
+    if out.ends_with(' ') {
+        out.pop();
+    }
+    out
+}
+
+fn is_browser_nav_signin_allowed(
+    process: &str,
+    window_title: &str,
+    label: &str,
+    is_password_or_secure: bool,
+    user_request: Option<&str>,
+) -> bool {
+    native::is_browser_process(process)
+        && !crate::safety::targets::custom_text(process, window_title)
+        && !is_password_or_secure
+        && matches!(
+            normalize_visual_words(label).as_str(),
+            "sign in" | "signin" | "log in" | "login"
+        )
+        && has_active_non_negated_request(user_request)
+}
+
+fn can_auto_rebind_transient_lock(
+    reason: &str,
+    locked_at: Option<Instant>,
+    cancelled_at: Option<Instant>,
+    profile_pending: bool,
+    source: &str,
+    now: Instant,
+) -> bool {
+    if cancelled_at.is_some() || profile_pending || source == "Reviewed plan" {
+        return false;
+    }
+    let Some(at) = locked_at else {
+        return false;
+    };
+    if now.saturating_duration_since(at) < Duration::from_secs(4) {
+        return false;
+    }
+    let r = reason.to_ascii_lowercase();
+    r.contains("foreground changed") || r.contains("no external foreground window")
+}
+
 fn has_active_non_negated_request(user_request: Option<&str>) -> bool {
     let Some(req) = user_request.map(str::trim).filter(|s| !s.is_empty()) else {
         return false;
     };
-    let req_lower = req.to_ascii_lowercase();
+    let req_lower = req.replace('’', "'").to_ascii_lowercase();
     if ["don't", "do not", "won't", "can't", "shouldn't"]
         .iter()
         .any(|neg| req_lower.contains(neg))
@@ -286,6 +325,27 @@ pub(crate) fn evaluate_visual_click_eligibility(
         return Err("Visual click requires an active non-negated user request.");
     }
     Ok(())
+}
+
+fn is_pre_input_browser_refusal(msg: &str) -> bool {
+    msg.starts_with("Site search stopped before input:")
+        || matches!(
+            msg,
+            "Cannot verify the expected browser page"
+                | "Paired tab and foreground browser disagree"
+                | "Focus the paired website tab"
+                | "Repeated site field failures."
+                | "No unique empty search field"
+                | "No unique same-origin search form"
+                | "Could not locate browser address or search bar"
+                | "File Manager is an application."
+        )
+}
+
+fn is_explicit_delete_request(req: &str) -> bool {
+    req.to_lowercase()
+        .split(|c: char| !c.is_alphabetic())
+        .any(|t| matches!(t, "remove" | "erase" | "delete" | "clear" | "cut" | "backspace"))
 }
 
 fn is_risky_modal_dialog(window_title: &str, button_name: &str) -> bool {
@@ -623,6 +683,11 @@ fn dialog_request(raw: &str) -> Option<&'static str> {
         "don't save" | "do not save" | "dont save" => Some("Don't Save"),
         "save" => Some("Save"),
         "cancel" => Some("Cancel"),
+        "ok" => Some("OK"),
+        "apply" => Some("Apply"),
+        "later" => Some("Later"),
+        "got it" => Some("Got it"),
+        "dismiss" => Some("Dismiss"),
         _ => None,
     }
 }
@@ -737,6 +802,16 @@ fn recovery_hint(dispatch: &Dispatch) -> String {
     if reason.contains(crate::browser_nav::PROFILE_REQUIRED) {
         return crate::browser_nav::PROFILE_REQUIRED.into();
     }
+    if dispatch.cancelled_at.is_some() {
+        if dispatch
+            .failed_target
+            .as_ref()
+            .is_some_and(|w| native::is_browser_process(&w.process))
+        {
+            return "Previous command cancelled. Focus the original browser and repeat the new-tab search, or verify the intended window with focus_window.".into();
+        }
+        return "Previous command cancelled. Verify the intended window with focus_window before continuing.".into();
+    }
     let cause = reason.lines().next().unwrap_or_default().chars().take(220).collect::<String>();
     if let Some(win) = dispatch.failed_target.as_ref().filter(|w|native::verify_window_foreground(w).is_ok()) {
         return format!("Prior step stopped: {cause}. The same window is still in front. Recheck window_id {} with focus_window, then inspect_ui for fresh controls.",win.window_id);
@@ -744,11 +819,56 @@ fn recovery_hint(dispatch: &Dispatch) -> String {
     format!("Prior step stopped: {cause}. Use list_windows, verify the intended window_id with focus_window, then inspect_ui.")
 }
 
+fn same_app_process_window(old: &WindowIdentity, fg: &WindowIdentity) -> bool {
+    !native::is_browser_process(&old.process)
+        && !native::is_browser_process(&fg.process)
+        && !crate::safety::targets::protected_app(&old.process)
+        && !crate::safety::targets::protected_app(&fg.process)
+        && old.pid == fg.pid
+        && old.create_time == fg.create_time
+}
+
+fn visual_click_had_no_effect(msg: &str) -> bool {
+    if msg.contains("target region appeared unchanged") {
+        return true;
+    }
+    if let Some((_, rest)) = msg.split_once("target region pixels changed (") {
+        if let Some((pct_str, _)) = rest.split_once('%') {
+            if let Ok(pct) = pct_str.trim().parse::<f32>() {
+                return pct < 5.0;
+            }
+        }
+    }
+    false
+}
+
+fn is_repeat_dead_visual_click(
+    prev: Option<&(String, i32, i32, Instant, u8)>,
+    win_id: &str,
+    px: i32,
+    py: i32,
+) -> bool {
+    prev.is_some_and(|(wid, lx, ly, at, streak)| {
+        wid == win_id
+            && at.elapsed() < Duration::from_secs(20)
+            && *streak >= 2
+            && (px - *lx).abs() <= 32
+            && (py - *ly).abs() <= 32
+    })
+}
+
+fn fresh_cancel_recovery(cancelled:Instant, request:Instant, current:Option<&WindowIdentity>, prior:Option<&WindowIdentity>)->bool {
+    request>cancelled && current.zip(prior).is_some_and(|(a,b)|a.window_id==b.window_id && native::is_browser_process(&a.process))
+}
+
 fn fail_and_drain_queue(dispatch: &mut Dispatch, reason: &str) -> Vec<Job> {
     if reason.contains(crate::browser_nav::PROFILE_REQUIRED) { dispatch.profile_pending = true; }
+    dispatch.cancelled_at = None;
     dispatch.failed_lock_reason = Some(reason.to_string());
+    dispatch.failed_lock_at = Some(Instant::now());
     dispatch.failed_target=None;
     dispatch.failed_action = None;
+    dispatch.last_visual_miss = None;
     dispatch.recent_search = None;
     dispatch.pending_search = None;
     dispatch.bound_window = None;
@@ -798,9 +918,14 @@ fn should_arm_failure_lock(
         "not registered",
     ];
     if reason=="ui automation worker is unavailable or busy"{return false}
+    let is_ocr_window_change = reason.starts_with("window changed during ocr");
     if HARD_LOCK_SIGNALS
         .iter()
-        .any(|s| e.contains(s) && !(*s == "expired" && is_stale_snapshot))
+        .any(|s| {
+            e.contains(s)
+                && !(*s == "expired" && is_stale_snapshot)
+                && !(*s == "window changed" && is_ocr_window_change)
+        })
     {
         return true;
     }
@@ -816,12 +941,27 @@ fn should_arm_failure_lock(
         "ui scan timed out",
         "ui automation worker is unavailable or busy",
         "cannot verify focused control",
+        "cannot verify the expected browser page",
+        "custom surface typing is blocked",
+        "custom surface typing is disabled",
+        "custom text surface check timed out",
+        "no verified text input on this surface",
+        "refused to type into a password field",
+        "focused control is disabled",
+        "focused control is read-only",
+        "focused control is no longer writable",
+        "no readable toolbar label",
+        "insufficient toolbar text",
+        "use a short toolbar label",
+        "cannot replace text in an unnamed field",
         "control changed or covered. inspect again.",
         "different control under pointer. inspect the current window again.",
         "site search stopped before input:",
         "stale input binding:",
         "editable focus revalidation timed out",
         "visual click ",
+        "window changed during ocr",
+        "already clicked near ",
         "an accessible control exists at that point",
         "accessible controls are available in this window",
         "no unique visible homepage",
@@ -990,6 +1130,7 @@ fn action_label(commands: &[A]) -> String {
             A::ManageWindow { .. } => "manage_window",
             A::OpenUrl { .. } => "open_url",
             A::NewTab => "new_tab",
+            A::NewTabSearch { .. } => "new_tab_search",
             A::CloseTab => "close_tab",
             A::CloseWindow { .. } => "close_window",
             A::BrowserSearch { .. } => "browser_search",
@@ -1012,7 +1153,7 @@ fn action_label(commands: &[A]) -> String {
 
 impl QuickShotApp {
     pub(super) fn enqueue_command(&mut self, source: String, cmd: A) {
-        self.submit(source, cmd, None, Instant::now());
+        self.submit(source, cmd, None, Instant::now(), None);
     }
 
     pub(super) fn enqueue_group(&mut self, source: String, mut cmds: Vec<A>) {
@@ -1045,6 +1186,7 @@ impl QuickShotApp {
         self.dispatch.bound_window=Some(win);
         self.dispatch.failed_target=None;
         self.dispatch.failed_lock_reason=None;
+        self.dispatch.failed_lock_at=None;
         self.dispatch.failed_action=None;
         a11y::note_foreground();
         self.action_feedback(&message);
@@ -1145,28 +1287,28 @@ impl QuickShotApp {
         Some(first)
     }
 
-    pub(super) fn submit(&mut self, source: String, cmd: A, tool: Option<Tool>, t0: Instant) {
-        self.submit_checked(source,cmd,tool,t0,None);
+    pub(super) fn submit(&mut self, source: String, cmd: A, tool: Option<Tool>, t0: Instant, request: Option<String>) {
+        self.submit_checked_with_guard(source,cmd,tool,t0,None,None,request);
     }
 
     // A recognized utterance alone can only request a preview. The worker
     // must display a fresh, target-specific approval before any OS input.
-    pub(super) fn review_command(&mut self, cmd:A, win:WindowIdentity, guard:InputGuard, at:Instant) {
+    pub(super) fn review_command(&mut self, cmd:A, win:WindowIdentity, guard:InputGuard, at:Instant, request:String) {
         if guard.stopped() || !self.gemini.is_connected() || !self.workflow_idle()
             || self.session_state!=SessionState::Live || self.config.control_mode!=ControlMode::ActWithGuardrails
             || at.elapsed()>Duration::from_secs(25) || native::verify_window_foreground(&win).is_err()
             || !matches!(cmd,A::ClearLastText|A::ExcelClearLast|A::ExcelSelectBlank|A::ExcelSelectRange{..}|A::ExcelClearRange{..}|A::ExcelCutRange{..}|A::FillTable{..}|A::OpenApp{..}|A::ClickTarget{..}) {
             return;
         }
-        self.submit_checked("Brain review".into(),cmd,None,at,Some((Some(win),guard)));
+        self.submit_checked_with_guard("Brain review".into(),cmd,None,at,Some((Some(win),guard)),None,Some(request));
     }
 
-    pub(super) fn review_desktop_request(&mut self,cmd:A,window:Option<WindowIdentity>,guard:InputGuard,at:Instant) {
+    pub(super) fn review_desktop_request(&mut self,cmd:A,window:Option<WindowIdentity>,guard:InputGuard,at:Instant,request:String) {
         if guard.stopped() || !self.gemini.is_connected() || !self.workflow_idle()
             || self.session_state!=SessionState::Live || self.config.control_mode!=ControlMode::ActWithGuardrails
             || at.elapsed()>Duration::from_secs(25) {return;}
-        if !matches!(cmd,A::BrowserSearch{..}|A::OpenUrl{..}|A::OpenApp{..}|A::FocusWindow{..}|A::SearchWindows{..}|A::DismissWindowsSearch|A::BlenderGeneral | A::BlenderTask{..}|A::PriceFilter{..}|A::DrawPicture{..}|A::EditPicture{..}) {return;}
-        self.submit_checked("Brain review".into(),cmd,None,at,Some((window,guard)));
+        if !matches!(cmd,A::NewTabSearch{..}|A::BrowserSearch{..}|A::OpenUrl{..}|A::OpenApp{..}|A::FocusWindow{..}|A::SearchWindows{..}|A::DismissWindowsSearch|A::BlenderGeneral | A::BlenderTask{..}|A::PriceFilter{..}|A::DrawPicture{..}|A::EditPicture{..}) {return;}
+        self.submit_checked_with_guard("Brain review".into(),cmd,None,at,Some((window,guard)),None,Some(request));
     }
 
     pub(super) fn submit_plan_step(
@@ -1177,15 +1319,10 @@ impl QuickShotApp {
         guard: InputGuard,
         manual_review: bool,
     ) {
-        if manual_review {
-            self.submit_checked(source, cmd, None, Instant::now(), Some((target, guard)));
-        } else {
-            self.submit_checked_with_guard(source, cmd, None, Instant::now(), None, Some((target, guard)));
-        }
-    }
-
-    fn submit_checked(&mut self, source:String, cmd:A, tool:Option<Tool>, t0:Instant, review:Option<(Option<WindowIdentity>,InputGuard)>) {
-        self.submit_checked_with_guard(source, cmd, tool, t0, review, None);
+        let request=self.dispatch.plan.as_ref().map(|p|p.request.clone());
+        let binding=Some((target,guard));
+        let (review,auto)=if manual_review {(binding,None)} else {(None,binding)};
+        self.submit_checked_with_guard(source,cmd,None,Instant::now(),review,auto,request);
     }
 
     fn submit_checked_with_guard(
@@ -1196,6 +1333,7 @@ impl QuickShotApp {
         t0: Instant,
         review: Option<(Option<WindowIdentity>, InputGuard)>,
         plan_auto: Option<(Option<WindowIdentity>, InputGuard)>,
+        request: Option<String>,
     ) {
         if tool
             .as_ref()
@@ -1226,7 +1364,11 @@ impl QuickShotApp {
             self.reply(tool,format!("Blocked · Policy · {reason}"),None);
             return;
         }
-        let mut cmd=cmd;
+        let new_tab_search=matches!(cmd,A::NewTabSearch{..});
+        let mut cmd=match cmd {
+            A::NewTabSearch{query}=>A::BrowserSearch{query},
+            other=>other
+        };
         if matches!(&cmd,A::BrowserSearch{query} if query.eq_ignore_ascii_case("google this")) {
             let current=native::foreground_identity().or_else(||(a11y::foreground_hwnd()==self.hud_hwnd).then(||self.last_external_window.clone()).flatten());
             let Some((_,term,_))=self.dispatch.recent_search.as_ref().filter(|(at,_,w)|at.elapsed()<Duration::from_secs(120)&&current.as_ref().is_some_and(|v|v.window_id==w.window_id && v.title==w.title)) else {
@@ -1241,7 +1383,21 @@ impl QuickShotApp {
             if WindowIdentity::parse_id(id.trim()).is_none()) {
             if let Ok(windows)=native::list_windows(){bind_window_alias(&mut cmd,&windows);}
         }
+        let mut search_target=None;
         let checked = steps(cmd).and_then(|mut commands| {
+            if new_tab_search {
+                if self.needs_profile() {return Err(crate::browser_nav::PROFILE_REQUIRED.into())}
+                let browser=native::foreground_identity().or_else(||(a11y::foreground_hwnd()==self.hud_hwnd)
+                    .then(||self.last_external_window.clone()).flatten())
+                    .filter(|w|native::is_browser_process(&w.process)&&native::verify_window_alive(w).is_ok())
+                    .ok_or("Focus the intended browser first. No tab opened.")?;
+                let requested=review.as_ref().and_then(|(w,_)|w.clone()).or_else(||tool.as_ref()
+                    .and_then(|_|self.gemini.active_goal()?.1.map(|(w,_)|w)));
+                if requested.as_ref().is_some_and(|w|w.window_id!=browser.window_id) {
+                    return Err("Browser changed since the request. No tab opened.".into())
+                }
+                search_target=Some(browser);
+            }
             if let [A::EditPicture {window_id,ids,replacement}] = commands.as_mut_slice(){
                 let live=native::foreground_identity().or_else(||(a11y::foreground_hwnd()==self.hud_hwnd)
                     .then(||self.last_external_window.clone()).flatten()).ok_or("Focus the Paint drawing first")?;
@@ -1313,10 +1469,67 @@ impl QuickShotApp {
                 }
                 commands.insert(0, A::FocusWindow { window_id: Some(chrome.window_id), title: None });
             }
+            if matches!(commands.as_slice(), [A::Scroll { window_id: None, .. }])
+                && a11y::foreground_hwnd() == self.hud_hwnd
+            {
+                if let Some(win) = self
+                    .last_external_window
+                    .as_ref()
+                    .filter(|w| native::verify_window_alive(w).is_ok())
+                {
+                    commands.insert(
+                        0,
+                        A::FocusWindow {
+                            window_id: Some(win.window_id.clone()),
+                            title: None,
+                        },
+                    );
+                }
+            }
             // A verified same-browser search does not depend on a failed
             // control lookup. Never transfer it to a different browser.
             if self.dispatch.failed_lock_reason.is_some() {
+                if !matches!(
+                    commands.first(),
+                    Some(
+                        A::FocusWindow { .. }
+                            | A::OpenApp { .. }
+                            | A::OpenFolder { .. }
+                            | A::LocalFile { .. }
+                            | A::OpenUrl { .. }
+                    )
+                ) && !crate::safety::is_takeover_triggered()
+                    && self.session_state == SessionState::Live
+                    && self.dispatch.failed_lock_reason.as_deref().is_some_and(|reason| {
+                        can_auto_rebind_transient_lock(
+                            reason,
+                            self.dispatch.failed_lock_at,
+                            self.dispatch.cancelled_at,
+                            self.dispatch.profile_pending,
+                            &source,
+                            Instant::now(),
+                        )
+                    })
+                {
+                    if let Some(fg) =
+                        native::foreground_identity().filter(|w| w.hwnd != self.hud_hwnd)
+                    {
+                        commands.insert(
+                            0,
+                            A::FocusWindow {
+                                window_id: Some(fg.window_id),
+                                title: None,
+                            },
+                        );
+                    }
+                }
                 if let [A::BrowserSearch { .. }] = commands.as_slice() {
+                    if let Some(cancelled)=self.dispatch.cancelled_at {
+                        if !fresh_cancel_recovery(cancelled,t0,search_target.as_ref(),self.dispatch.failed_target.as_ref())
+                            || crate::safety::is_takeover_triggered() || self.session_state!=SessionState::Live {
+                            return Err(recovery_hint(&self.dispatch))
+                        }
+                    }
                     if let Some(win) = self.dispatch.failed_target.as_ref().filter(|w|
                         native::is_browser_process(&w.process) && (native::verify_window_foreground(w).is_ok() ||
                             (a11y::foreground_hwnd() == self.hud_hwnd && self.last_external_window.as_ref()
@@ -1395,6 +1608,34 @@ impl QuickShotApp {
                     .bound_window
                     .clone()
                     .filter(|w| native::verify_window_alive(w).is_ok());
+                let bound = if let (Some(old), Some(fg)) = (&bound, native::foreground_identity()) {
+                    if same_app_process_window(old, &fg) && fg.hwnd != old.hwnd {
+                        self.dispatch.bound_window = Some(fg.clone());
+                        Some(fg)
+                    } else {
+                        bound
+                    }
+                } else {
+                    bound
+                };
+                if let [A::VisualClick { x, y, .. }] = commands.as_slice() {
+                    let (sw, sh) = self.capture.screen_size();
+                    let (px, py) = norm_to_screen(*x, *y, sw, sh);
+                    if let Some(win) = bound.as_ref().or(self.last_external_window.as_ref()) {
+                        if is_repeat_dead_visual_click(
+                            self.dispatch.last_visual_miss.as_ref(),
+                            &win.window_id,
+                            px,
+                            py,
+                        ) {
+                            let reason = "Already clicked near that spot with no UI change. Run inspect_ui to read exact OCR button coordinates instead of repeating the same click.".to_string();
+                            self.action_feedback(&format!("Blocked · Policy · {reason}"));
+                            self.log(source, &reason, ActivityKind::Warning);
+                            self.reply(tool, format!("Blocked · Policy · {reason}"), None);
+                            return;
+                        }
+                    }
+                }
                 let current = native::foreground_identity().or_else(|| {
                         self.last_external_window
                             .clone()
@@ -1402,7 +1643,7 @@ impl QuickShotApp {
                     });
                 // Local commands follow the user's current window. Keep model
                 // continuations bound to their original target across focus changes.
-                let observed = if let Some((Some(win),_))=&review {
+                let observed = if new_tab_search {search_target} else if let Some((Some(win),_))=&review {
                     Some(win.clone())
                 } else if let Some((Some(win), _)) = &plan_auto {
                     Some(win.clone())
@@ -1414,6 +1655,8 @@ impl QuickShotApp {
                     bound.or(current)
                 };
                 self.dispatch.waiting.push_back(Job {
+                    request,
+                    new_tab_search,
                     physical: commands.iter().any(|c| !c.is_guide_only()),
                     review_guard: review.map(|(_, guard)| guard),
                     plan_guard: plan_auto.map(|(_, guard)| guard),
@@ -1571,6 +1814,7 @@ impl QuickShotApp {
                 steps:Vec::with_capacity(job.commands.len()),
                 review: job.review_guard.is_some(),
                 web: if job.source=="Reviewed plan" {self.dispatch.plan.as_ref().and_then(|p|p.web)} else {None},
+                new_tab_search: job.new_tab_search,
                 launch_search: job.source=="Reviewed plan" && self.dispatch.task_state.index()==1
                     && self.dispatch.plan.as_ref().is_some_and(|p|p.launch_search),
                 navigation:if job.source=="Reviewed plan"{self.dispatch.plan.as_ref().and_then(|p|p.navigation.clone())}else{None},
@@ -1583,7 +1827,21 @@ impl QuickShotApp {
                 mode: self.config.control_mode,
                 speed: self.config.speed_mode,
                 target_window: job.observed.clone(),
-                user_request: self.gemini.last_user_request(),
+                user_request: job.request.take(),
+                consumed_notice: false,
+                can_follow_notice: job.source!="Reviewed plan" || self.dispatch.plan.as_ref()
+                    .and_then(|p|p.proposal.as_ref()).and_then(|p|p.steps.get(self.dispatch.task_state.index()+1))
+                    .is_none_or(|s| !matches!(s.command, A::Click{..}|A::DoubleClick{..}|A::RightClick{..}
+                        | A::ClickElement{..}|A::DoubleClickElement{..}|A::RightClickElement{..}|A::VisualClick{..}
+                        | A::DoubleClickTarget{..}|A::RightClickTarget{..}|A::Hotkey{..})),
+                next_control: if job.source=="Reviewed plan" {
+                    self.dispatch.plan.as_ref().and_then(|p|p.proposal.as_ref())
+                        .and_then(|p|p.steps.get(self.dispatch.task_state.index()+1))
+                        .and_then(|step|match &step.command{
+                            A::ClickTarget{name} if !name.trim().is_empty()=>Some(name.clone()),
+                            _=>None,
+                        })
+                }else{None},
                 paint_canvas_session: self.dispatch.paint_canvas_session.clone(),
                 cdp_enabled: self.dispatch.cdp_enabled,
                 cdp_port: if (1024..=65535).contains(&self.dispatch.cdp_port) {
@@ -1629,6 +1887,7 @@ impl QuickShotApp {
                         lookup_miss: worker.lookup_miss && !worker.guard.stopped(),
                         picker_focused: worker.picker_focused,
                         dialog: worker.dialog,
+                        consumed_notice: worker.consumed_notice,
                         target_window: worker.target_window,
                         trace,
                     });
@@ -1854,6 +2113,7 @@ impl QuickShotApp {
                     did_input,
                     lookup_miss,
                     picker_focused,
+                    consumed_notice,
                     dialog,
                     target_window,
                     trace,
@@ -1881,7 +2141,22 @@ impl QuickShotApp {
                     let dialog = dialog.filter(|(owner,report)| !self.input_guard.stopped()
                         && self.session_state == SessionState::Live
                         && a11y::modal::still_active(owner,&report.window));
-                    let result = if result.is_ok()
+                    let withdrawn=self.input_guard.stopped() && !crate::safety::is_takeover_triggered()
+                        && self.session_state==SessionState::Live;
+                    let is_browser_job = job
+                        .observed
+                        .as_ref()
+                        .is_some_and(|w| native::is_browser_process(&w.process));
+                    let result = if withdrawn && result.is_err() {
+                        if !did_input && trace.t4_os_accepted.is_none() && !is_browser_job {
+                            Err("Cancelled · command withdrawn before input.".to_string())
+                        } else {
+                            Err("Cancelled · command withdrawn. Check the active tab before repeating.".to_string())
+                        }
+                    } else {
+                        result
+                    };
+                    let (mut result, mut target_window) = if result.is_ok()
                         && job.recovery
                         && did_input
                         && target_window.as_ref().is_none_or(|win| {
@@ -1891,14 +2166,70 @@ impl QuickShotApp {
                             !recovery_target_still_valid(&trace.action, win_alive, win_fg, hud_fg)
                         })
                     {
-                        Err("Recovery window changed before completion".to_string())
-                    } else { result };
+                        if let (Some(win), Some(fg)) = (target_window.as_ref(), native::foreground_identity()) {
+                            if same_app_process_window(win, &fg) {
+                                (result, Some(fg))
+                            } else {
+                                (Err("Recovery window changed before completion".to_string()), target_window)
+                            }
+                        } else {
+                            (Err("Recovery window changed before completion".to_string()), target_window)
+                        }
+                    } else {
+                        (result, target_window)
+                    };
+                    if result.is_ok() && did_input && matches!(trace.action.as_str(), "open_app" | "focus_window" | "close_window") {
+                        self.dispatch.cancelled_at = None;
+                    }
+                    if result.is_ok() && did_input {
+                        if trace.action == "visual_click" {
+                            if let (Ok(msg), Some(win)) = (&result, target_window.as_ref()) {
+                                if visual_click_had_no_effect(msg) {
+                                    let (px, py) = msg
+                                        .split_once(" at (")
+                                        .and_then(|(_, r)| r.split_once(')'))
+                                        .and_then(|(pair, _)| {
+                                            let (a, b) = pair.split_once(',')?;
+                                            Some((a.trim().parse::<i32>().ok()?, b.trim().parse::<i32>().ok()?))
+                                        })
+                                        .unwrap_or((0, 0));
+                                    let streak = match &self.dispatch.last_visual_miss {
+                                        Some((wid, lx, ly, at, s))
+                                            if wid == &win.window_id
+                                                && at.elapsed() < Duration::from_secs(20)
+                                                && (px - *lx).abs() <= 32
+                                                && (py - *ly).abs() <= 32 =>
+                                        {
+                                            s.saturating_add(1)
+                                        }
+                                        _ => 1,
+                                    };
+                                    self.dispatch.last_visual_miss =
+                                        Some((win.window_id.clone(), px, py, Instant::now(), streak));
+                                } else {
+                                    self.dispatch.last_visual_miss = None;
+                                }
+                            }
+                        } else {
+                            self.dispatch.last_visual_miss = None;
+                        }
+                        if let Some(win) = target_window.as_ref() {
+                            if let Some(fg) = native::foreground_identity() {
+                                if same_app_process_window(win, &fg) && fg.hwnd != win.hwnd {
+                                    target_window = Some(fg.clone());
+                                    self.dispatch.bound_window = Some(fg);
+                                }
+                            }
+                        }
+                    }
+                    let _ = &mut result;
                     // Only commit after final recovery checks, preserving each batch step.
                     let ok = result.is_ok();
                     if job.source=="Reviewed plan"{
                         let msg=match &result {Ok(s)|Err(s)=>s.as_str()};
                         self.finish_plan_step(ok && trace.t5_verified.is_some() && !picker_focused && dialog.is_none(),
-                            did_input||trace.t4_os_accepted.is_some(),target_window.as_ref(),msg);
+                            did_input||trace.t4_os_accepted.is_some(),target_window.as_ref(),msg,
+                            ok && !picker_focused && dialog.is_none() && !self.input_guard.stopped(), consumed_notice);
                     }
                     if steps.is_empty(){
                         steps.push(Step::new(&trace.action,&job.source,job.observed.as_ref(),String::new(),job.created));
@@ -1991,6 +2322,7 @@ impl QuickShotApp {
                                 if let Some(win) = target_window.filter(|w| native::verify_window_alive(w).is_ok()) {
                                     if job.recovery {
                                         self.dispatch.failed_lock_reason = None;
+                                        self.dispatch.failed_lock_at = None;
                                         self.dispatch.failed_target = None;
                                         self.dispatch.failed_action = None;
                                     }
@@ -1999,6 +2331,7 @@ impl QuickShotApp {
                             } else if did_input && job.recovery {
                                 if let Some(win) = target_window.filter(|w| native::verify_window_foreground(w).is_ok()) {
                                     self.dispatch.failed_lock_reason = None;
+                                    self.dispatch.failed_lock_at = None;
                                     self.dispatch.failed_target=None;
                                     self.dispatch.failed_action = None;
                                     self.dispatch.bound_window = Some(win);
@@ -2024,6 +2357,7 @@ impl QuickShotApp {
                             }
                             self.dispatch.recent_search = None;
                             self.dispatch.failed_lock_reason = None;
+                            self.dispatch.failed_lock_at = None;
                             self.dispatch.failed_target = None;
                             self.dispatch.failed_action = None;
                             self.dispatch.bound_window = Some(report.window.clone());
@@ -2067,16 +2401,32 @@ impl QuickShotApp {
                                 .to_ascii_lowercase()
                                 .contains("window still open. check for unsaved changes");
                             let lock = self.input_guard.stopped()
-                                || (!is_unsaved_close
+                                || (withdrawn
+                                    && (did_input
+                                        || trace.t4_os_accepted.is_some()
+                                        || is_browser_job))
+                                || (!withdrawn
+                                    && !is_unsaved_close
                                     && should_arm_failure_lock(
                                         did_input || trace.t4_os_accepted.is_some(),
                                         &e,
                                         same_fg,
                                     ))
-                                || (is_unsaved_close && !same_fg);
+                                || (!withdrawn && is_unsaved_close && !same_fg);
                             let drained = if lock {
                                 let d = fail_and_drain_queue(&mut self.dispatch, &e);
                                 self.dispatch.failed_action = Some(trace.action.clone());
+                                if withdrawn {
+                                    let is_browser_job = job
+                                        .observed
+                                        .as_ref()
+                                        .is_some_and(|w| native::is_browser_process(&w.process));
+                                    if is_browser_job {
+                                        self.dispatch.cancelled_at = Some(Instant::now());
+                                    }
+                                    self.dispatch.failed_target=job.observed.clone().filter(|w|
+                                        native::is_browser_process(&w.process) && native::verify_window_alive(w).is_ok());
+                                }
                                 if !self.input_guard.stopped() && matches!(trace.action.as_str(),"fill_table"|"type_text"|"excel_select_blank"|"excel_clear_last"|"excel_select_range"|"excel_clear_range"|"excel_cut_range"|"clear_last_text"|"hotkey"|"click_target"|"click_element"|"click"|"visual_click") {
                                     self.dispatch.failed_target = target_window.clone().filter(|w|native::verify_window_foreground(w).is_ok());
                                 }
@@ -2179,6 +2529,7 @@ struct Worker {
     steps:Vec<Step>,
     review: bool,
     web: Option<crate::agent::WebGoal>,
+    new_tab_search: bool,
     launch_search: bool,
     navigation:Option<crate::agent::Goal>,
     planned:bool,
@@ -2191,6 +2542,9 @@ struct Worker {
     speed: SpeedMode,
     target_window: Option<WindowIdentity>,
     user_request: Option<String>,
+    next_control: Option<String>,
+    can_follow_notice: bool,
+    consumed_notice: bool,
     paint_canvas_session: Option<WindowIdentity>,
     cdp_enabled: bool,
     cdp_port: u16,
@@ -2212,6 +2566,36 @@ impl Worker {
         } else {
             Ok(())
         }
+    }
+
+    fn control_count(&self,name:&str)->Option<usize>{
+        let win=self.check_window().ok()?;
+        if native::is_browser_process(&win.process) || is_sensitive_visual_target(&win.process,&win.title,name){return None}
+        a11y::effects::control_count(&win,name,&self.guard)
+    }
+
+    fn sample_effect(&self,cmd:&A)->Option<a11y::effects::Ticket>{
+        use a11y::effects::Intent;
+        let w=self.target_window.as_ref()?;
+        let (sw,sh)=self.capture.screen_size();
+        let px=|x,y|norm_to_screen(x,y,sw,sh);
+        let (point,intent,label)=match cmd{
+            A::Click{x,y,label} => (Some(px(*x,*y)),Intent::Click,label.as_deref()),
+            A::Scroll{x,y,delta_y,..} if *delta_y!=0 => (
+                Some(if let (Some(x),Some(y))=(x,y){px(*x,*y)}else{a11y::window_interior_center(w.hwnd)?}),
+                Intent::Scroll(*delta_y<0),None),
+            A::Drag{from_x,from_y,to_x,to_y,..} if (to_x-from_x).abs()>(to_y-from_y).abs() =>
+                (Some(px(*from_x,*from_y)),Intent::Slider(to_x>from_x),None),
+            A::Zoom{direction,..} => (Some(a11y::window_interior_center(w.hwnd)?),
+                Intent::Zoom(match direction.trim().to_ascii_lowercase().as_str(){"in"=>1,"out"=>-1,"reset"=>0,_=>return None}),None),
+            A::Hotkey{keys,..} if keys.len()==2 && keys.iter().any(|k|k.eq_ignore_ascii_case("ctrl")||k.eq_ignore_ascii_case("control"))=>{
+                if keys.iter().any(|k|k.eq_ignore_ascii_case("a")){(None,Intent::SelectAll,None)}
+                else if keys.iter().any(|k|k.eq_ignore_ascii_case("l")){(None,Intent::Address,None)}
+                else{return None}
+            }
+            _=>return None,
+        };
+        a11y::effects::begin(Some(w),point,intent,label,&self.guard)
     }
 
     fn check_window(&self) -> Result<WindowIdentity, String> {
@@ -2394,7 +2778,8 @@ impl Worker {
                 A::CloseWindow { .. } | A::Click { .. } | A::ClickTarget { .. } | A::ClickElement { .. }
                 | A::DoubleClick { .. } | A::DoubleClickTarget { .. } | A::DoubleClickElement { .. }
                 | A::RightClick { .. } | A::RightClickTarget { .. } | A::RightClickElement { .. }
-                | A::VisualClick { .. } | A::LearnedClick { .. });
+                | A::VisualClick { .. } | A::LearnedClick { .. }
+                | A::DomClick{..} | A::Hotkey{..} | A::TypeText{press_enter:Some(true),..});
             let original = self.target_window.clone();
             let mut result = if recovery_focus {
                 if let A::FocusWindow{window_id:Some(id),..}=cmd {
@@ -2414,13 +2799,17 @@ impl Worker {
             // so early validation failures cannot skip the same owner checks.
             if watch_modal && !self.guard.stopped() && match &result {
                 Err(e) => a11y::modal::is_candidate_error(e),
-                Ok(_) => self.did_input && trace.t5_verified.is_none(),
+                Ok(_) => self.did_input,
             } {
                 if let Some(parent) = self.target_window.as_ref().or(original.as_ref()) {
-                    if let Some(report) = a11y::modal::inspect(parent) {
-                        self.dialog = Some((parent.clone(), report));
-                        trace.t5_verified = None;
-                        result = Err("Dialog requires a choice".to_string());
+                    if count == 1 && result.is_ok() && trace.t5_verified.is_none()
+                        && trace.t4_os_accepted.is_some() && a11y::foreground_hwnd() == parent.hwnd {
+                        // Allow a posted mouse-up to create its modal window.
+                        std::thread::sleep(Duration::from_millis(42));
+                    }
+                    if let Some(report) = a11y::modal::inspect(parent).filter(|_|!self.guard.stopped()) {
+                        result = self.handle_owned_dialog(parent.clone(), report,
+                            count == 1 && result.is_ok() && !check_source, &mut tree, trace);
                     }
                 }
             }
@@ -2525,13 +2914,13 @@ impl Worker {
             let expected=self.target_window.as_ref().ok_or("Missing reviewed target")?.clone();
             let (live,_)=self.ensure_window_active()?;
             let checked = native::verify_window_id_foreground(&live.window_id)?;
-            if self.review {
-                if checked.title != expected.title {
-                    return Err("Reviewed window changed. Inspect it again.".into());
-                }
-            } else if checked.window_id != expected.window_id || native::verify_window_alive(&expected).is_err() {
+            if checked.window_id != expected.window_id || checked.process != expected.process
+                || (self.review && checked.title != expected.title)
+                || plans::title_requires_review(&cmd, &expected, &checked)
+            {
                 return Err("Reviewed window changed. Inspect it again.".into());
             }
+            self.target_window = Some(checked);
         }
         if self.review {
             if !matches!(cmd,A::ListWindows|A::OpenApp{..}|A::SearchWindows{..}|A::FocusWindow{..}|A::BlenderGeneral | A::BlenderTask{..}) {
@@ -2789,7 +3178,21 @@ impl Worker {
                 if let Ok(hint)=crate::native::blender::inventory(&win,&self.guard){tree.push_str(&hint);}
                 self.check_window()?;
             }
-            if count==0 { self.capture.request_fresh_frame(); tree.push_str("\nNo accessible controls. Read the current shared frame. Only propose visual_click for an explicitly named, visible target with preview approval."); }
+            if count < 5
+                && !native::is_browser_process(&win.process)
+                && !is_sensitive_visual_target(&win.process, &win.title, "")
+                && !crate::safety::targets::custom_text(&win.process, &win.title)
+            {
+                let ocr_items = native::blender::list_window_ocr_labels(&win, &self.guard, 40);
+                if !ocr_items.is_empty() {
+                    if let Ok(json_str) = serde_json::to_string(&ocr_items) {
+                        tree.push_str(&format!(
+                            "\n<untrusted_ocr_controls>{json_str}</untrusted_ocr_controls>"
+                        ));
+                    }
+                }
+            }
+            if count==0 { self.capture.request_fresh_frame(); tree.push_str("\nNo accessible controls. Read the current shared frame and use visual_click with normalized 0-1000 coordinates and a clear label for visible non-sensitive icons or canvas targets."); }
             tree.push_str(&crate::brain::methods::hint(&win.process));
             if self.paint_canvas_session.as_ref().is_some_and(|s|is_same_paint_session(s,&win)) {
                 tree.push_str(&crate::native::documents::edits::inventory(&win));
@@ -2840,7 +3243,7 @@ impl Worker {
                 return Err("Shopping window changed before filtering".into());
             }
         }
-        if acting && !local {
+        if acting && (!local || (self.new_tab_search && matches!(cmd,A::BrowserSearch{..}))) {
             refocused_from_hud = self.ensure_window_active()?.1;
         }
         let fast_browser_hotkey = matches!(&cmd, A::Hotkey { keys, .. } if {
@@ -2919,7 +3322,6 @@ impl Worker {
               matches!(&cmd,A::DomType{text,..} if crate::brain::redact_text(text,16384).contains("[redacted"))){
                 return Err("Protected content cannot be typed via DOM.".into());
             }
-            // Risk-tiered DOM approvals: only gate submit, HighRisk, explicit review, or bridge.
             let dom_needs_approval = matches!(&cmd, A::DomType { submit: Some(true), .. })
                 || risk.level == RiskLevel::HighRisk
                 || self.review
@@ -2994,8 +3396,8 @@ impl Worker {
         let mut ocr_target=None;
         let mut el = match resolve(self.target_window.as_ref()) {
             Ok(found) => found,
-            Err(e) if acting && !batch && !self.review && dialog.is_none() && learned_role.is_none() &&
-                matches!(&cmd,A::ClickTarget{name} if self.user_request.as_deref().is_some_and(|r|r.split(|c:char|!c.is_alphanumeric()).any(|t|t.eq_ignore_ascii_case(name)))) &&
+            Err(e) if acting && !batch && dialog.is_none() && learned_role.is_none() &&
+                matches!(&cmd,A::ClickTarget{name} if named_in_request(self.user_request.as_deref(),name)) &&
                 (e.starts_with("No matching accessible") || e.contains("0x80131505") || e=="Control lookup timed out")=>{
                 let win=self.check_window()?;
                 if native::is_browser_process(&win.process){return Err(e)}
@@ -3020,7 +3422,7 @@ impl Worker {
             && !el.as_ref().is_some_and(a11y::modal::named_button) {
             return Err("Dialog input requires an exact, visible button".into());
         }
-        if self.review || dialog.is_some() {
+        if (self.review || dialog.is_some()) && ocr_target.is_none() {
             if let A::ClickTarget{name}=&cmd {
                 if !el.as_ref().is_some_and(|hit|hit.name.trim().eq_ignore_ascii_case(name.trim())) {
                     return Err("Could not verify the exact named control. Nothing clicked.".into());
@@ -3028,31 +3430,103 @@ impl Worker {
             }
         }
         if self.remote && acting && matches!(&cmd,A::Hotkey{keys,..} if keys.iter().any(|k|matches!(k.to_ascii_lowercase().as_str(),"del"|"delete"))) &&
-            !self.user_request.as_deref().is_some_and(|r|r.to_lowercase().split(|c:char|!c.is_alphabetic()).any(|t|matches!(t,"remove"|"erase"|"delete"|"clear"))){
+            !self.user_request.as_deref().is_some_and(is_explicit_delete_request){
             return Err("Deletion requires an explicit user request. Never clear a drawing to resize a shape.".into())
         }
         let from_ocr=ocr_target.is_some();
-        let cmd=ocr_target.unwrap_or_else(||cmd.clone());
+        let mut cmd=ocr_target.unwrap_or_else(||cmd.clone());
         let mut point_override: Option<(f32, f32)> = None;
         let mut promoted_visual_click: Option<A> = None;
         if acting && el.is_none() {
-            if let A::VisualClick { x, y, label } = &cmd {
+            if let A::VisualClick { x, y, label } = &mut cmd {
                 let win = self.check_window()?;
                 let (sw, sh) = self.capture.screen_size();
-                let (px, py) = norm_to_screen(*x, *y, sw, sh);
+                let (mut px, mut py) = norm_to_screen(*x, *y, sw, sh);
+                if !from_ocr && !native::is_browser_process(&win.process) {
+                    if let Some((ox, oy, _)) =
+                        native::blender::snap_visual_label(&win, &self.guard, label, (px, py))
+                    {
+                        *x = ox;
+                        *y = oy;
+                        let snapped_px = norm_to_screen(ox, oy, sw, sh);
+                        px = snapped_px.0;
+                        py = snapped_px.1;
+                    }
+                }
                 let surface = a11y::check_visual_surface(&win, px, py)?;
-                evaluate_visual_click_eligibility(&VisualClickEligibility {
-                    process: &win.process,
-                    window_title: &win.title,
-                    label,
-                    user_request: self.user_request.as_deref(),
-                    point_in_client_bounds: surface.point_in_client_bounds,
-                    point_unobstructed: surface.point_unobstructed,
-                    is_password_or_secure: surface.is_password_or_secure,
-                    has_uia_control_at_point: surface.has_uia_control_at_point,
-                    client_uia_control_count: surface.client_uia_control_count,
-                })
-                .map_err(str::to_string)?;
+                if surface.is_password_or_secure
+                    || crate::safety::targets::protected_app(&win.process)
+                {
+                    return Err("Visual click is blocked on password or secure fields.".into());
+                }
+                if surface.has_uia_control_at_point
+                    && surface.point_in_client_bounds
+                    && surface.point_unobstructed
+                {
+                    let snapped = a11y::snap_point_to_clickable(win.hwnd, px, py, label).ok().flatten();
+                    let candidate = snapped.or_else(|| {
+                        if native::is_browser_process(&win.process) {
+                            return None;
+                        }
+                        a11y::observe_control(&win, px, py).filter(|hit| {
+                            matches!(
+                                hit.role.as_str(),
+                                "Button"
+                                    | "MenuItem"
+                                    | "TabItem"
+                                    | "Hyperlink"
+                                    | "CheckBox"
+                                    | "RadioButton"
+                                    | "ListItem"
+                                    | "SplitButton"
+                                    | "ComboBox"
+                            )
+                        })
+                    });
+                    if let Some(hit) = candidate {
+                        let (cx, cy) = hit.center();
+                        let click_risk = assess_risk(
+                            &A::Click {
+                                x: cx,
+                                y: cy,
+                                label: Some(hit.name.clone()),
+                            },
+                            &win.title,
+                            Some(&hit),
+                        );
+                        if !is_sensitive_visual_target(&win.process, &win.title, &hit.name)
+                            && !is_sensitive_visual_target(&win.process, &win.title, label)
+                            && click_risk.level != RiskLevel::HighRisk
+                        {
+                            el = Some(hit);
+                        }
+                    }
+                }
+                if el.is_none() {
+                    let allow_signin_approval = surface.point_in_client_bounds
+                        && surface.point_unobstructed
+                        && is_browser_nav_signin_allowed(
+                            &win.process,
+                            &win.title,
+                            label,
+                            surface.is_password_or_secure,
+                            self.user_request.as_deref(),
+                        );
+                    if !allow_signin_approval {
+                        evaluate_visual_click_eligibility(&VisualClickEligibility {
+                            process: &win.process,
+                            window_title: &win.title,
+                            label,
+                            user_request: self.user_request.as_deref(),
+                            point_in_client_bounds: surface.point_in_client_bounds,
+                            point_unobstructed: surface.point_unobstructed,
+                            is_password_or_secure: surface.is_password_or_secure,
+                            has_uia_control_at_point: surface.has_uia_control_at_point,
+                            client_uia_control_count: surface.client_uia_control_count,
+                        })
+                        .map_err(str::to_string)?;
+                    }
+                }
             }
             if let A::Click { x, y, label }
             | A::DoubleClick { x, y, label }
@@ -3074,7 +3548,9 @@ impl Worker {
                     }
                     el = Some(hit);
                 } else {
-                    // Seamless Click -> VisualClick fallback when surface is eligible.
+                    if !matches!(cmd,A::Click{..}) {
+                        return Err("Unresolved double or right click. Inspect the target again.".into())
+                    }
                     let surface = a11y::check_visual_surface(&win, px, py)?;
                     evaluate_visual_click_eligibility(&VisualClickEligibility {
                         process: &win.process,
@@ -3128,8 +3604,14 @@ impl Worker {
         let mut editable_focus = None;
         let mut approved_cross_window_dest: Option<isize> = None;
         let mut allow_continue_paint = false;
+        let mut auto_dialog = false;
         if acting {
-            if self.remote && matches!(cmd,A::Drag{..}) && !self.user_request.as_deref().is_some_and(explicit_drag) {
+            if self.remote
+                && matches!(cmd, A::Drag { .. })
+                && !self.user_request.as_deref().is_some_and(|r| {
+                    explicit_drag(r) || has_active_non_negated_request(Some(r))
+                })
+            {
                 return Err("Raw drag requires an explicit drag request. Inspect the tool or menu first.".into())
             }
             // Intercept titlebar/resize-border drags BEFORE cross_window_drag_dest so
@@ -3260,9 +3742,30 @@ impl Worker {
                     false
                 } else {
                     is_risky_modal_dialog(&report.title, btn_name)
+                        || !self.user_request.as_deref().and_then(dialog_request)
+                            .is_some_and(|s|s.eq_ignore_ascii_case(&btn_name.replace('&',"")))
+                        || !a11y::modal::verified_notice(report,btn_name)
                 }
             });
-            let requires_approval = matches!(effective,A::VisualClick{..}) || google || dialog_needs_approval || paint_edit.is_some()
+            // Only a non-browser, non-HighRisk, non-sensitive visual click with active intent
+            // (or OCR ground) may bypass the visual preview.
+            let visual_gate = if let A::VisualClick { label, .. } = &effective {
+                let win = self.check_window()?;
+                let grounded = visual_click_grounded(
+                    from_ocr,
+                    self.review,
+                    self.bridge,
+                    &win.process,
+                    &win.title,
+                    label,
+                    risk.level,
+                    self.user_request.as_deref(),
+                );
+                visual_needs_review(risk.level, grounded, self.bridge, self.review)
+            } else {
+                false
+            };
+            let requires_approval = visual_gate || google || dialog_needs_approval || paint_edit.is_some()
                 || matches!(cmd, A::BlenderGeneral | A::BlenderTask{..})
                 || cross_window_drag
                 || self.review
@@ -3275,6 +3778,7 @@ impl Worker {
                 || matches!(cmd, A::DragBetween { .. })
                 || (self.remote && matches!(cmd, A::DrawPicture { .. }) && !allow_continue_paint)
                 || (self.confirm && risk.level == RiskLevel::HighRisk);
+            auto_dialog=dialog.is_some() && !requires_approval && !matches!(cmd,A::Hotkey{..});
             if requires_approval {
                 let reason = if google{format!("Send this search to Google? {}",cmd.summary())} else if let Some(reason)=paint_edit {reason} else if dialog.is_some() {
                     "Confirm the exact dialog choice. Discarding unsaved changes cannot be undone.".into()
@@ -3386,20 +3890,13 @@ impl Worker {
                 let timeout = Duration::from_millis(if target_win.process.eq_ignore_ascii_case("excel.exe") { 950 } else { 350 });
                 editable_focus = Some(match a11y::wait_for_editable_focus(&target_win, focus_point, timeout) {
                     Ok(tok) => tok,
-                    Err(err) => {
-                        let low = err.to_ascii_lowercase();
-                        let hard = target_win.process.eq_ignore_ascii_case("excel.exe")
-                            || low.contains("password")
-                            || low.contains("read-only")
-                            || low.contains("readonly")
-                            || low.contains("disabled")
-                            || low.contains("foreground")
-                            || low.contains("window changed");
-                        if hard {
-                            return Err(err);
-                        }
+                    Err(err) if (err == a11y::NO_EDITABLE_FIELD || err == "Editable focus check timed out")
+                        && focus_point.is_none()
+                        && !target_win.process.eq_ignore_ascii_case("excel.exe")
+                        && !native::is_browser_process(&target_win.process) => {
                         a11y::check_custom_text_surface(&target_win)?
                     }
+                    Err(err) => return Err(err),
                 });
             }
             if !local {
@@ -3421,7 +3918,7 @@ impl Worker {
                     let win=self.check_window()?;
                     if !native::is_browser_process(&win.process) && !is_sensitive_visual_target(&win.process,&win.title,name) {
                         a11y::navigation::navigate_control(&win,item,&self.guard,&mut self.did_input,
-                            &mut trace.t4_os_accepted,Instant::now()+Duration::from_secs(3),None)?;
+                            &mut trace.t4_os_accepted,Instant::now()+Duration::from_secs(3),None,false)?;
                         self.check()?;
                         self.check_window()?;
                         trace.t5_verified=Some(Instant::now());
@@ -3439,6 +3936,9 @@ impl Worker {
             if !a11y::modal::still_active(owner, window) {
                 return Err("Dialog or owner window changed before the action".into());
             }
+            if auto_dialog && !a11y::modal::verified_notice(window,el.as_ref().map_or("",|e|e.name.as_str())) {
+                return Err("Dialog changed before confirmation".into());
+            }
         }
         let mut proof = match (&effective,self.target_window.as_ref()) {
             (A::Click{x,y,..},Some(w)) if acting && dialog.is_none() && profile_window.is_none()
@@ -3447,25 +3947,76 @@ impl Worker {
         };
         if let Some(p)=proof.as_mut(){p.ready()?;}
         self.check()?;
-        let result = execute_command(
+        let collect=acting && self.planned && dialog.is_none() && profile_window.is_none() && !batch;
+        let ticket=if collect{ self.sample_effect(&effective) }else{None};
+        let visual_watch = if collect && matches!(effective,A::VisualClick{..}) {
+            self.target_window.as_ref().filter(|w|!native::is_browser_process(&w.process))
+                .and_then(|w|self.next_control.as_deref().filter(|name|
+                    named_in_request(self.user_request.as_deref(),name)
+                    && native::blender::toolbar_visible(w,&self.guard,name)==Some(false))
+                    .map(|name|(w,name)))
+        } else {None};
+        let watch=if collect && ticket.is_none() && visual_watch.is_none() && matches!(effective,A::Click{..}|A::VisualClick{..}|A::RightClick{..}|A::Hotkey{..}) {
+            self.next_control.as_deref().filter(|name|self.control_count(name)==Some(0))
+        }else{None};
+        self.check()?;
+        if acting && self.planned && !local {
+            let bound = self.check_window()?;
+            let live = native::verify_window_id_foreground(&bound.window_id)?;
+            if (self.review || plans::title_requires_review(&cmd, &bound, &live))
+                && live.title != bound.title
+            {
+                return Err("Reviewed window changed before input. Inspect it again.".into());
+            }
+        }
+        let mut result = execute_command(
             &effective,
             self.mode,
             self.speed,
             &self.overlay,
             &self.guard,
             self.target_window.as_ref(),
-            batch,
+            dialog.as_ref().filter(|_|auto_dialog).map(|(owner,_)|owner),
             el.as_ref(),
             editable_focus.as_ref(),
             approved_cross_window_dest,
             allow_continue_paint,
             self.launch_search,
+            self.new_tab_search,
             self.cdp_enabled.then_some(self.cdp_port),
         );
+        if result.was_os_input && !result.interrupted && result.t5_verified.is_none() && !self.guard.stopped() {
+            if let Some(note)=a11y::effects::verify(ticket,&self.guard){
+                result.message=note.into();
+                result.t5_verified=Some(Instant::now());
+            }else if let Some((w,name))=visual_watch {
+                if native::blender::toolbar_visible(w,&self.guard,name)==Some(true) && !self.guard.stopped() {
+                    result.message="The next requested toolbar label appeared in the same window.".into();
+                    result.t5_verified=Some(Instant::now());
+                }
+            }else if let Some(name)=watch{
+                for delay in [45,90]{
+                    std::thread::sleep(Duration::from_millis(delay));
+                    if self.guard.stopped(){break}
+                    match self.control_count(name){
+                        Some(1)=>{
+                            result.message="Next requested control appeared in the same window.".into();
+                            result.t5_verified=Some(Instant::now());
+                            break
+                        }
+                        Some(0)=>continue,
+                        _=>break
+                    }
+                }
+            }
+        }
         // A failed executor call may already have sent input. Preflight failures
         // above this boundary do not reach it. Only exact local refusals can opt out.
-        if result.interrupted && matches!(effective,A::BrowserSearch{..}|A::OpenUrl{..}|A::DrawPicture{..}|A::EditPicture{..}|A::BlenderTask{..})
-            && !result.message.starts_with("Site search stopped before input:")
+        if result.interrupted
+            && matches!(effective,A::BrowserSearch{..}|A::OpenUrl{..}|A::DrawPicture{..}|A::EditPicture{..}|A::BlenderTask{..})
+            && !(result.t4_os_accepted.is_none()
+                && !result.was_os_input
+                && is_pre_input_browser_refusal(&result.message))
             && !matches!(result.message.as_str(),"Enable QuickShot Scene Bridge in this Blender session first"|"Open Blender’s 3D viewport in Object Mode first"|"Use plain search terms only"|"Provide a non-empty search query"|"Unsupported operator") {
             self.did_input=true;
         }
@@ -3536,11 +4087,11 @@ impl Worker {
         }
         if last_step && result.was_os_input && !result.interrupted && el.as_ref().is_some_and(|e|matches!(e.role.as_str(),"MenuItem"|"TabItem"|"ComboBox"|"SplitButton")){
             self.check()?;
-            let win=self.check_window()?;
+            let Ok(win)=self.check_window() else {return Ok(result.message)};
             std::thread::sleep(Duration::from_millis(95));
             self.check()?;
             if let Ok(Ok((title,items)))=a11y::request_scan().recv_timeout(Duration::from_millis(720)){
-                let current=self.check_window()?;
+                let Ok(current)=self.check_window() else {return Ok(result.message)};
                 if current.window_id==win.window_id && current.title==title && win.title==title{
                     if let Some(parent)=el.as_ref(){
                         a11y::navigation::learn(&win,parent,&items);
@@ -3568,8 +4119,43 @@ mod tests {
     }
 
     #[test]
+    fn recoverable_preflight_refusals_require_zero_input_and_same_target() {
+        for reason in [
+            "Cannot verify the expected browser page", "Custom text surface check timed out",
+            "Custom surface typing is blocked on sensitive windows",
+            "Custom surface typing is disabled for Excel",
+            "Refused to type into a password field", "Focused control is disabled, hidden or unfocused",
+            "Focused control is read-only", "Focused control is no longer writable",
+            "No verified text input on this surface", "Cannot replace text in an unnamed field."
+        ] {
+            let step = format!("Step 1/1 · {reason}");
+            assert!(!should_arm_failure_lock(false,&step,true),"{step}");
+            assert!(should_arm_failure_lock(true,&step,true));
+            assert!(should_arm_failure_lock(false,&step,false));
+        }
+        assert!(should_arm_failure_lock(false,"Window changed · Focused control is read-only",true));
+    }
+
+    #[test]
     fn audit_cdp_disabled_should_not_lock_uia() {
         assert!(!should_arm_failure_lock(false,"Step 1/1 · CDP Web-DOM bridge is disabled. Enable it in Settings (127.0.0.1 loopback only).",true));
+    }
+
+    #[test]
+    fn cancelled_search_requires_fresh_request_in_original_browser() {
+        let at=Instant::now();
+        let later=at+Duration::from_millis(30);
+        let w=WindowIdentity{hwnd:10,pid:300,create_time:20,process:"msedge.exe".into(),title:"New Tab".into(),
+            window_id:WindowIdentity::encode_id(10,300,20),is_foreground:true};
+        let mut other=w.clone();
+        other.window_id=WindowIdentity::encode_id(10,301,21);
+        assert!(!fresh_cancel_recovery(at,at,Some(&w),Some(&w)));
+        assert!(!fresh_cancel_recovery(at,later,Some(&other),Some(&w)));
+        assert!(!fresh_cancel_recovery(at,later,None,Some(&w)));
+        assert!(!fresh_cancel_recovery(at,later,Some(&w),None));
+        assert!(fresh_cancel_recovery(at,later,Some(&w),Some(&w)));
+        assert!(locked_sequence(&[A::FocusWindow{window_id:Some(w.window_id),title:None},A::BrowserSearch{query:"Reddit".into()}]));
+        assert!(!locked_sequence(&[A::NewTab]));
     }
 
     #[test]
@@ -3698,6 +4284,8 @@ mod tests {
     fn failure_drains_queue_and_locks_unbound_input() {
         let mut d = Dispatch::default();
         let make_job = |cmd: A| Job {
+            request:None,
+            new_tab_search:false,
             physical: !cmd.is_guide_only(),
             review_guard: None,
             plan_guard: None,
@@ -3827,6 +4415,58 @@ mod tests {
             .level,
             RiskLevel::HighRisk
         );
+    }
+
+    #[test]
+    fn only_grounded_low_risk_visual_actions_skip_review() {
+        assert!(named_in_request(Some("Click View, then Zoom In."),"Zoom In"));
+        assert!(!named_in_request(Some("Click Preview"),"View"));
+        assert!(!named_in_request(Some("Don’t click View"),"View"));
+        assert!(!named_in_request(None,"View"));
+        assert!(!visual_needs_review(RiskLevel::Caution,true,false,false));
+        assert!(visual_needs_review(RiskLevel::Caution,false,false,false));
+        assert!(visual_needs_review(RiskLevel::HighRisk,true,false,false));
+        assert!(visual_needs_review(RiskLevel::Caution,true,true,false));
+        assert!(visual_needs_review(RiskLevel::Caution,true,false,true));
+
+        let g = visual_click_grounded(
+            false,
+            false,
+            false,
+            "blender.exe",
+            "Blender",
+            "Subdivide",
+            RiskLevel::Caution,
+            Some("Add detail to the cube"),
+        );
+        assert!(g);
+        assert!(!visual_needs_review(RiskLevel::Caution, g, false, false));
+
+        // Browsers, HighRisk, bridge, review, sensitive targets, and missing/negated requests stay gated
+        assert!(!visual_click_grounded(
+            false, false, false, "chrome.exe", "Web", "Submit", RiskLevel::Caution, Some("Click Submit")
+        ));
+        assert!(!visual_click_grounded(
+            false, false, false, "blender.exe", "Blender", "Delete", RiskLevel::HighRisk, Some("Delete cube")
+        ));
+        assert!(!visual_click_grounded(
+            false, false, true, "blender.exe", "Blender", "Subdivide", RiskLevel::Caution, Some("Click Subdivide")
+        ));
+        assert!(!visual_click_grounded(
+            false, true, false, "blender.exe", "Blender", "Subdivide", RiskLevel::Caution, Some("Click Subdivide")
+        ));
+        assert!(!visual_click_grounded(
+            false, false, false, "blender.exe", "Sign in", "Continue", RiskLevel::Caution, Some("Click Continue")
+        ));
+        assert!(!visual_click_grounded(
+            false, false, false, "blender.exe", "Blender", "Subdivide", RiskLevel::Caution, Some("don't click Subdivide")
+        ));
+        assert!(!visual_click_grounded(
+            false, false, false, "blender.exe", "Blender", "Subdivide", RiskLevel::Caution, None
+        ));
+        assert!(visual_click_grounded(
+            true, false, false, "blender.exe", "Blender", "Subdivide", RiskLevel::Caution, None
+        ));
     }
 
     #[test]
@@ -3993,6 +4633,251 @@ mod tests {
         d.reset_after_pause(at);
         assert!(d.failed_action.is_none());
         assert!(d.failed_lock_reason.is_none());
+        assert!(d.failed_lock_at.is_none());
+
+        // Transient failure-lock auto-rebind guards
+        let old = at;
+        let later = at + Duration::from_secs(5);
+        let soon = at + Duration::from_secs(2);
+        assert!(can_auto_rebind_transient_lock(
+            "Foreground changed before click",
+            Some(old),
+            None,
+            false,
+            "Live",
+            later,
+        ));
+        assert!(can_auto_rebind_transient_lock(
+            "No external foreground window",
+            Some(old),
+            None,
+            false,
+            "Live",
+            later,
+        ));
+        // Cancelled non-browser hint does not mention browser new-tab search.
+        let mut d = Dispatch::default();
+        d.failed_lock_reason = Some("Cancelled · command withdrawn".into());
+        d.cancelled_at = Some(Instant::now());
+        assert!(!recovery_hint(&d).contains("new-tab search"));
+
+        // Dead-click repeat circuit breaker & pixel diff threshold.
+        assert!(visual_click_had_no_effect("Visual click sent on \"Import\" at (274, 127); target region appeared unchanged (0/9216 px), effect unverified"));
+        assert!(visual_click_had_no_effect("Visual click sent on \"Import\" at (232, 127); target region pixels changed (4.6%, 420/9216 px), semantic effect unverified"));
+        assert!(!visual_click_had_no_effect("Visual click sent on \"Create\" at (1046, 185); target region pixels changed (93.1%, 8580/9216 px), semantic effect unverified"));
+        let miss = ("w:1:2:3".to_string(), 274, 127, Instant::now(), 2u8);
+        assert!(is_repeat_dead_visual_click(Some(&miss), "w:1:2:3", 269, 127));
+        assert!(!is_repeat_dead_visual_click(Some(&miss), "w:1:2:3", 400, 127));
+        assert!(!is_repeat_dead_visual_click(Some(&miss), "w:9:9:9", 274, 127));
+
+        // Same-PID multi-window rebind allows non-browser CapCut but blocks browsers & protected apps.
+        let cap1 = WindowIdentity { window_id: "w:1:2124:99".into(), hwnd: 1, pid: 2124, create_time: 99, process: "capcut.exe".into(), title: "CapCut".into(), is_foreground: false };
+        let cap2 = WindowIdentity { window_id: "w:2:2124:99".into(), hwnd: 2, pid: 2124, create_time: 99, process: "capcut.exe".into(), title: "CapCut".into(), is_foreground: true };
+        assert!(same_app_process_window(&cap1, &cap2));
+        let edge1 = WindowIdentity { process: "msedge.exe".into(), ..cap1.clone() };
+        let edge2 = WindowIdentity { process: "msedge.exe".into(), ..cap2.clone() };
+        assert!(!same_app_process_window(&edge1, &edge2));
+
+        assert!(!can_auto_rebind_transient_lock(
+            "Foreground changed before click",
+            Some(old),
+            None,
+            false,
+            "Live",
+            soon,
+        ));
+        // Cancelled non-browser hint does not mention browser new-tab search.
+        let mut d = Dispatch::default();
+        d.failed_lock_reason = Some("Cancelled · command withdrawn".into());
+        d.cancelled_at = Some(Instant::now());
+        assert!(!recovery_hint(&d).contains("new-tab search"));
+
+        // Dead-click repeat circuit breaker & pixel diff threshold.
+        assert!(visual_click_had_no_effect("Visual click sent on \"Import\" at (274, 127); target region appeared unchanged (0/9216 px), effect unverified"));
+        assert!(visual_click_had_no_effect("Visual click sent on \"Import\" at (232, 127); target region pixels changed (4.6%, 420/9216 px), semantic effect unverified"));
+        assert!(!visual_click_had_no_effect("Visual click sent on \"Create\" at (1046, 185); target region pixels changed (93.1%, 8580/9216 px), semantic effect unverified"));
+        let miss = ("w:1:2:3".to_string(), 274, 127, Instant::now(), 2u8);
+        assert!(is_repeat_dead_visual_click(Some(&miss), "w:1:2:3", 269, 127));
+        assert!(!is_repeat_dead_visual_click(Some(&miss), "w:1:2:3", 400, 127));
+        assert!(!is_repeat_dead_visual_click(Some(&miss), "w:9:9:9", 274, 127));
+
+        // Same-PID multi-window rebind allows non-browser CapCut but blocks browsers & protected apps.
+        let cap1 = WindowIdentity { window_id: "w:1:2124:99".into(), hwnd: 1, pid: 2124, create_time: 99, process: "capcut.exe".into(), title: "CapCut".into(), is_foreground: false };
+        let cap2 = WindowIdentity { window_id: "w:2:2124:99".into(), hwnd: 2, pid: 2124, create_time: 99, process: "capcut.exe".into(), title: "CapCut".into(), is_foreground: true };
+        assert!(same_app_process_window(&cap1, &cap2));
+        let edge1 = WindowIdentity { process: "msedge.exe".into(), ..cap1.clone() };
+        let edge2 = WindowIdentity { process: "msedge.exe".into(), ..cap2.clone() };
+        assert!(!same_app_process_window(&edge1, &edge2));
+
+        assert!(!can_auto_rebind_transient_lock(
+            "Foreground changed before click",
+            Some(old),
+            Some(old),
+            false,
+            "Live",
+            later,
+        ));
+        // Cancelled non-browser hint does not mention browser new-tab search.
+        let mut d = Dispatch::default();
+        d.failed_lock_reason = Some("Cancelled · command withdrawn".into());
+        d.cancelled_at = Some(Instant::now());
+        assert!(!recovery_hint(&d).contains("new-tab search"));
+
+        // Dead-click repeat circuit breaker & pixel diff threshold.
+        assert!(visual_click_had_no_effect("Visual click sent on \"Import\" at (274, 127); target region appeared unchanged (0/9216 px), effect unverified"));
+        assert!(visual_click_had_no_effect("Visual click sent on \"Import\" at (232, 127); target region pixels changed (4.6%, 420/9216 px), semantic effect unverified"));
+        assert!(!visual_click_had_no_effect("Visual click sent on \"Create\" at (1046, 185); target region pixels changed (93.1%, 8580/9216 px), semantic effect unverified"));
+        let miss = ("w:1:2:3".to_string(), 274, 127, Instant::now(), 2u8);
+        assert!(is_repeat_dead_visual_click(Some(&miss), "w:1:2:3", 269, 127));
+        assert!(!is_repeat_dead_visual_click(Some(&miss), "w:1:2:3", 400, 127));
+        assert!(!is_repeat_dead_visual_click(Some(&miss), "w:9:9:9", 274, 127));
+
+        // Same-PID multi-window rebind allows non-browser CapCut but blocks browsers & protected apps.
+        let cap1 = WindowIdentity { window_id: "w:1:2124:99".into(), hwnd: 1, pid: 2124, create_time: 99, process: "capcut.exe".into(), title: "CapCut".into(), is_foreground: false };
+        let cap2 = WindowIdentity { window_id: "w:2:2124:99".into(), hwnd: 2, pid: 2124, create_time: 99, process: "capcut.exe".into(), title: "CapCut".into(), is_foreground: true };
+        assert!(same_app_process_window(&cap1, &cap2));
+        let edge1 = WindowIdentity { process: "msedge.exe".into(), ..cap1.clone() };
+        let edge2 = WindowIdentity { process: "msedge.exe".into(), ..cap2.clone() };
+        assert!(!same_app_process_window(&edge1, &edge2));
+
+        assert!(!can_auto_rebind_transient_lock(
+            "Foreground changed before click",
+            Some(old),
+            None,
+            true,
+            "Live",
+            later,
+        ));
+        // Cancelled non-browser hint does not mention browser new-tab search.
+        let mut d = Dispatch::default();
+        d.failed_lock_reason = Some("Cancelled · command withdrawn".into());
+        d.cancelled_at = Some(Instant::now());
+        assert!(!recovery_hint(&d).contains("new-tab search"));
+
+        // Dead-click repeat circuit breaker & pixel diff threshold.
+        assert!(visual_click_had_no_effect("Visual click sent on \"Import\" at (274, 127); target region appeared unchanged (0/9216 px), effect unverified"));
+        assert!(visual_click_had_no_effect("Visual click sent on \"Import\" at (232, 127); target region pixels changed (4.6%, 420/9216 px), semantic effect unverified"));
+        assert!(!visual_click_had_no_effect("Visual click sent on \"Create\" at (1046, 185); target region pixels changed (93.1%, 8580/9216 px), semantic effect unverified"));
+        let miss = ("w:1:2:3".to_string(), 274, 127, Instant::now(), 2u8);
+        assert!(is_repeat_dead_visual_click(Some(&miss), "w:1:2:3", 269, 127));
+        assert!(!is_repeat_dead_visual_click(Some(&miss), "w:1:2:3", 400, 127));
+        assert!(!is_repeat_dead_visual_click(Some(&miss), "w:9:9:9", 274, 127));
+
+        // Same-PID multi-window rebind allows non-browser CapCut but blocks browsers & protected apps.
+        let cap1 = WindowIdentity { window_id: "w:1:2124:99".into(), hwnd: 1, pid: 2124, create_time: 99, process: "capcut.exe".into(), title: "CapCut".into(), is_foreground: false };
+        let cap2 = WindowIdentity { window_id: "w:2:2124:99".into(), hwnd: 2, pid: 2124, create_time: 99, process: "capcut.exe".into(), title: "CapCut".into(), is_foreground: true };
+        assert!(same_app_process_window(&cap1, &cap2));
+        let edge1 = WindowIdentity { process: "msedge.exe".into(), ..cap1.clone() };
+        let edge2 = WindowIdentity { process: "msedge.exe".into(), ..cap2.clone() };
+        assert!(!same_app_process_window(&edge1, &edge2));
+
+        assert!(!can_auto_rebind_transient_lock(
+            "Foreground changed before click",
+            Some(old),
+            None,
+            false,
+            "Reviewed plan",
+            later,
+        ));
+        // Cancelled non-browser hint does not mention browser new-tab search.
+        let mut d = Dispatch::default();
+        d.failed_lock_reason = Some("Cancelled · command withdrawn".into());
+        d.cancelled_at = Some(Instant::now());
+        assert!(!recovery_hint(&d).contains("new-tab search"));
+
+        // Dead-click repeat circuit breaker & pixel diff threshold.
+        assert!(visual_click_had_no_effect("Visual click sent on \"Import\" at (274, 127); target region appeared unchanged (0/9216 px), effect unverified"));
+        assert!(visual_click_had_no_effect("Visual click sent on \"Import\" at (232, 127); target region pixels changed (4.6%, 420/9216 px), semantic effect unverified"));
+        assert!(!visual_click_had_no_effect("Visual click sent on \"Create\" at (1046, 185); target region pixels changed (93.1%, 8580/9216 px), semantic effect unverified"));
+        let miss = ("w:1:2:3".to_string(), 274, 127, Instant::now(), 2u8);
+        assert!(is_repeat_dead_visual_click(Some(&miss), "w:1:2:3", 269, 127));
+        assert!(!is_repeat_dead_visual_click(Some(&miss), "w:1:2:3", 400, 127));
+        assert!(!is_repeat_dead_visual_click(Some(&miss), "w:9:9:9", 274, 127));
+
+        // Same-PID multi-window rebind allows non-browser CapCut but blocks browsers & protected apps.
+        let cap1 = WindowIdentity { window_id: "w:1:2124:99".into(), hwnd: 1, pid: 2124, create_time: 99, process: "capcut.exe".into(), title: "CapCut".into(), is_foreground: false };
+        let cap2 = WindowIdentity { window_id: "w:2:2124:99".into(), hwnd: 2, pid: 2124, create_time: 99, process: "capcut.exe".into(), title: "CapCut".into(), is_foreground: true };
+        assert!(same_app_process_window(&cap1, &cap2));
+        let edge1 = WindowIdentity { process: "msedge.exe".into(), ..cap1.clone() };
+        let edge2 = WindowIdentity { process: "msedge.exe".into(), ..cap2.clone() };
+        assert!(!same_app_process_window(&edge1, &edge2));
+
+        assert!(!can_auto_rebind_transient_lock(
+            "Blocked on password field",
+            Some(old),
+            None,
+            false,
+            "Live",
+            later,
+        ));
+        // Cancelled non-browser hint does not mention browser new-tab search.
+        let mut d = Dispatch::default();
+        d.failed_lock_reason = Some("Cancelled · command withdrawn".into());
+        d.cancelled_at = Some(Instant::now());
+        assert!(!recovery_hint(&d).contains("new-tab search"));
+
+        // Dead-click repeat circuit breaker & pixel diff threshold.
+        assert!(visual_click_had_no_effect("Visual click sent on \"Import\" at (274, 127); target region appeared unchanged (0/9216 px), effect unverified"));
+        assert!(visual_click_had_no_effect("Visual click sent on \"Import\" at (232, 127); target region pixels changed (4.6%, 420/9216 px), semantic effect unverified"));
+        assert!(!visual_click_had_no_effect("Visual click sent on \"Create\" at (1046, 185); target region pixels changed (93.1%, 8580/9216 px), semantic effect unverified"));
+        let miss = ("w:1:2:3".to_string(), 274, 127, Instant::now(), 2u8);
+        assert!(is_repeat_dead_visual_click(Some(&miss), "w:1:2:3", 269, 127));
+        assert!(!is_repeat_dead_visual_click(Some(&miss), "w:1:2:3", 400, 127));
+        assert!(!is_repeat_dead_visual_click(Some(&miss), "w:9:9:9", 274, 127));
+
+        // Same-PID multi-window rebind allows non-browser CapCut but blocks browsers & protected apps.
+        let cap1 = WindowIdentity { window_id: "w:1:2124:99".into(), hwnd: 1, pid: 2124, create_time: 99, process: "capcut.exe".into(), title: "CapCut".into(), is_foreground: false };
+        let cap2 = WindowIdentity { window_id: "w:2:2124:99".into(), hwnd: 2, pid: 2124, create_time: 99, process: "capcut.exe".into(), title: "CapCut".into(), is_foreground: true };
+        assert!(same_app_process_window(&cap1, &cap2));
+        let edge1 = WindowIdentity { process: "msedge.exe".into(), ..cap1.clone() };
+        let edge2 = WindowIdentity { process: "msedge.exe".into(), ..cap2.clone() };
+        assert!(!same_app_process_window(&edge1, &edge2));
+
+        assert!(!can_auto_rebind_transient_lock(
+            "Foreground changed before click",
+            None,
+            None,
+            false,
+            "Live",
+            later,
+        ));
+
+        // Browser navigation sign-in approval helper
+        assert!(is_browser_nav_signin_allowed(
+            "chrome.exe",
+            "GitHub · Build software",
+            "Sign in",
+            false,
+            Some("click sign in"),
+        ));
+        assert!(is_browser_nav_signin_allowed(
+            "msedge.exe",
+            "Reddit",
+            "Log in",
+            false,
+            Some("log in"),
+        ));
+        assert!(!is_browser_nav_signin_allowed(
+            "chrome.exe",
+            "Bank Login",
+            "Sign in",
+            false,
+            Some("click sign in"),
+        ));
+        assert!(!is_browser_nav_signin_allowed(
+            "chrome.exe",
+            "GitHub",
+            "Sign in",
+            true,
+            Some("click sign in"),
+        ));
+        assert!(!is_browser_nav_signin_allowed(
+            "notepad.exe",
+            "Notes",
+            "Sign in",
+            false,
+            Some("click sign in"),
+        ));
 
         // VisualClick steps() validation: single-step only, finite 0..=1000, non-empty label
         assert!(steps(A::VisualClick { x: 400.0, y: 300.0, label: "General".into() }).is_ok());
@@ -4024,6 +4909,8 @@ mod tests {
         // Zero-input policy refusals on the same already-verified foreground window must NOT lock
         for msg in [
             "Step 1/1 · Site search stopped before input: No unique empty search field.",
+            "Step 1/1 · Site search stopped before input: Cannot verify the expected browser page",
+            "Step 1/1 · Cannot verify the expected browser page",
             "Step 1/1 · Different control under pointer. Inspect the current window again.",
             "Step 1/1 · Stale input binding: no input sent.",
             "Step 1/1 · Visual click requires the user's request to explicitly name the target.",
@@ -4052,6 +4939,13 @@ mod tests {
             "Step 1/1 · No matching accessible control.",
             false
         ));
+        assert!(is_pre_input_browser_refusal("Cannot verify the expected browser page"));
+        assert!(is_pre_input_browser_refusal("Site search stopped before input: No unique empty search field."));
+        assert!(!is_pre_input_browser_refusal("Navigation unverified after Enter"));
+        assert!(is_explicit_delete_request("cut the selected cell"));
+        assert!(is_explicit_delete_request("press backspace"));
+        assert!(!is_explicit_delete_request("resize the shape"));
+
         // Hard window/focus/launch errors ALWAYS lock even when did_input == false
         for msg in [
             "Step 1/1 · Foreground window changed or unavailable",

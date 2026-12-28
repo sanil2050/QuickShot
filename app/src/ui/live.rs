@@ -322,6 +322,22 @@ impl QuickShotApp {
         }
         if crate::protocol::stop_intent(&text).is_none()
             && self.plan_goal(&text,self.last_external_window.clone(),InputGuard::default(),Instant::now()){return;}
+        if self.config.planner_enabled
+            && self.brain.is_planner_ready()
+            && crate::protocol::stop_intent(&text).is_none()
+            && crate::inference::prefers_vision_reasoner(
+                &text,
+                self.last_external_window.as_ref().map(|w| w.process.as_str()),
+            )
+            && self.plan_open_goal(
+                &text,
+                self.last_external_window.clone(),
+                InputGuard::default(),
+                Instant::now(),
+            )
+        {
+            return;
+        }
         if self.route_local(&text) {
             return;
         }
@@ -334,7 +350,8 @@ impl QuickShotApp {
             parse_quickshot_commands(&text)
         };
         if !cmds.is_empty() {
-            self.enqueue_group("HUD Input".into(), cmds);
+            let cmd=if cmds.len()==1 {cmds.into_iter().next().unwrap()} else {ActionCommand::BatchActions{actions:cmds}};
+            self.submit("HUD Input".into(),cmd,None,Instant::now(),Some(text));
         } else if self.last_external_window.as_ref().is_some_and(|w|
             crate::native::verify_window_alive(w).is_ok() && self.brain.flows.exact_saved(&text,&w.process)) {
             if self.mini_pill {self.expand(&self.ctx.clone());}
@@ -346,6 +363,17 @@ impl QuickShotApp {
             self.gemini.send_text(text.clone(), t0);
             self.transcripts.push_back((now_hms(), "You".into(), text));
             while self.transcripts.len() > 500 { self.transcripts.pop_front(); }
+        } else if self.config.planner_enabled
+            && self.brain.is_planner_ready()
+            && crate::protocol::stop_intent(&text).is_none()
+            && self.plan_open_goal(
+                &text,
+                self.last_external_window.clone(),
+                InputGuard::default(),
+                Instant::now(),
+            )
+        {
+            return;
         } else {
             if self.last_external_window.as_ref().is_some_and(|w|crate::brain::agentnet::hint(&text,Some(&w.process)).is_some())
                 || crate::brain::agentnet::hint(&text,None).is_some(){
@@ -683,15 +711,11 @@ impl QuickShotApp {
                     }
                     if action(Button::new("Extension folder").with(Icon::Puzzle), 148.) {
                         if let Ok(mut exe) = std::env::current_exe() {
-                            exe.pop();
-                            let mut ext_dir = exe.join("browser-extension");
-                            if !ext_dir.join("manifest.json").is_file() {
-                                ext_dir = exe.join("../../browser-extension");
+                            // From target/<profile>/QuickShot.exe to the bundled extension.
+                            for _ in 0..3 {
+                                exe.pop();
                             }
-                            if !ext_dir.join("manifest.json").is_file() {
-                                self.show_toast("QuickShot browser extension folder missing.");
-                                return;
-                            }
+                            let ext_dir = exe.join("browser-extension");
                             let _ = std::process::Command::new("explorer").arg(ext_dir).spawn();
                         }
                     }

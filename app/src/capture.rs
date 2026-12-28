@@ -30,6 +30,20 @@ pub struct CapturedFrame {
     pub diff_pct: f32,
 }
 
+fn pick_fresh_frame(frame: Option<CapturedFrame>, before_seq: u64) -> Option<CapturedFrame> {
+    frame.filter(|f| f.seq > before_seq)
+}
+
+const MAX_PLANNER_JPEG_BYTES: usize = 512 * 1024;
+
+fn encode_jpeg_base64_bounded(bytes: &[u8]) -> Option<String> {
+    use base64::Engine;
+    if bytes.is_empty() || bytes.len() > MAX_PLANNER_JPEG_BYTES {
+        return None;
+    }
+    Some(base64::engine::general_purpose::STANDARD.encode(bytes))
+}
+
 const PREVIEW_MAX_EDGE: u32 = 1920;
 const PREVIEW_INTERVAL: Duration = Duration::from_nanos(1_000_000_000 / 30);
 
@@ -258,6 +272,72 @@ impl ScreenCaptureService {
             .ok()?
             .clone()
             .filter(|f| f.captured_at.elapsed() < Duration::from_secs(3))
+    }
+
+    #[allow(dead_code)]
+    pub fn capture_zoom_crop_base64(
+        &self,
+        x_norm: f32,
+        y_norm: f32,
+    ) -> Option<(String, (f32, f32, f32, f32))> {
+        with_desktop_pixels(|pixels, sw, sh| {
+            let (left, top, cw, ch) = compute_zoom_crop_rect(x_norm, y_norm, sw, sh);
+            let mut rgb = Vec::with_capacity(cw * ch * 3);
+            for row in top..top + ch {
+                let base = (row * sw + left) * 4;
+                for p in pixels[base..base + cw * 4].chunks_exact(4) {
+                    rgb.extend_from_slice(&[p[2], p[1], p[0]]);
+                }
+            }
+            let jpeg = encode_jpeg(&rgb, cw as u32, ch as u32, 92)?;
+            let b64 = encode_jpeg_base64_bounded(&jpeg)
+                .ok_or_else(|| "Zoom crop exceeded byte cap".to_string())?;
+            let bounds = (
+                left as f32 * 1000.0 / sw.max(1) as f32,
+                top as f32 * 1000.0 / sh.max(1) as f32,
+                (left + cw) as f32 * 1000.0 / sw.max(1) as f32,
+                (top + ch) as f32 * 1000.0 / sh.max(1) as f32,
+            );
+            Ok((b64, bounds))
+        })
+        .ok()
+    }
+
+    pub fn latest_jpeg_base64(&self) -> Option<String> {
+        let frame = match self.latest_jpeg() {
+            Some(f) => f,
+            None => {
+                self.request_fresh_frame();
+                let deadline = Instant::now() + Duration::from_millis(350);
+                loop {
+                    if let Some(f) = self.latest_jpeg() {
+                        break f;
+                    }
+                    if Instant::now() >= deadline {
+                        return None;
+                    }
+                    thread::sleep(Duration::from_millis(25));
+                }
+            }
+        };
+        encode_jpeg_base64_bounded(frame.jpeg_bytes.as_slice())
+    }
+
+    pub fn fresh_jpeg_base64(&self) -> Option<String> {
+        let before_seq = self.latest_jpeg().map(|f| f.seq).unwrap_or(0);
+        self.request_fresh_frame();
+        let deadline = Instant::now() + Duration::from_millis(450);
+        let frame = loop {
+            if let Some(f) = pick_fresh_frame(self.latest_jpeg(), before_seq) {
+                break f;
+            }
+            if Instant::now() >= deadline {
+                // Static screen fallback: reuse the latest fresh-enough (<3s) frame if any.
+                break self.latest_jpeg()?;
+            }
+            thread::sleep(Duration::from_millis(25));
+        };
+        encode_jpeg_base64_bounded(frame.jpeg_bytes.as_slice())
     }
 
     pub fn request_detail(&self, point: Option<(f32, f32, usize, usize)>) {
@@ -788,6 +868,22 @@ fn capture_desktop_bgra(surface: &mut Option<ScreenDib>) -> Result<(&[u8], usize
     surface.as_mut().unwrap().read()
 }
 
+#[allow(dead_code)]
+fn compute_zoom_crop_rect(
+    x_norm: f32,
+    y_norm: f32,
+    sw: usize,
+    sh: usize,
+) -> (usize, usize, usize, usize) {
+    let cw = 640.min(sw).max(1);
+    let ch = 360.min(sh).max(1);
+    let cx = ((x_norm.clamp(0.0, 1000.0) / 1000.0) * sw as f32).round() as usize;
+    let cy = ((y_norm.clamp(0.0, 1000.0) / 1000.0) * sh as f32).round() as usize;
+    let left = cx.saturating_sub(cw / 2).min(sw.saturating_sub(cw));
+    let top = cy.saturating_sub(ch / 2).min(sh.saturating_sub(ch));
+    (left, top, cw, ch)
+}
+
 /// The frame stays in the worker and is dropped immediately after the local check.
 pub(crate) fn with_desktop_pixels<T>(
     check: impl FnOnce(&[u8], usize, usize) -> Result<T, String>,
@@ -1008,5 +1104,48 @@ mod jpeg_tests {
         let d_mis = compare_crops(&base, &small);
         assert_eq!(d_mis.total_pixels, 0);
         assert!(!d_mis.visually_changed);
+    }
+
+    #[test]
+    fn jpeg_base64_cap_and_round_trip() {
+        use base64::Engine;
+        assert!(encode_jpeg_base64_bounded(&[]).is_none());
+        let oversized = vec![0xFFu8; MAX_PLANNER_JPEG_BYTES + 1];
+        assert!(encode_jpeg_base64_bounded(&oversized).is_none());
+
+        let exact = vec![0xABu8; MAX_PLANNER_JPEG_BYTES];
+        let b64_exact = encode_jpeg_base64_bounded(&exact).unwrap();
+        assert_eq!(
+            base64::engine::general_purpose::STANDARD
+                .decode(&b64_exact)
+                .unwrap(),
+            exact
+        );
+
+        let sample = vec![0xFFu8, 0xD8, 0xFF, 0xE0, 0x01, 0x02, 0xFF, 0xD9];
+        let b64 = encode_jpeg_base64_bounded(&sample).unwrap();
+        assert_eq!(
+            base64::engine::general_purpose::STANDARD
+                .decode(&b64)
+                .unwrap(),
+            sample
+        );
+    }
+
+    #[test]
+    fn fresh_frame_selection_requires_strictly_newer_seq() {
+        let mk = |seq: u64| CapturedFrame {
+            captured_at: Instant::now(),
+            seq,
+            jpeg_bytes: Arc::new(vec![1, 2, 3]),
+            width: 10,
+            height: 10,
+            diff_pct: 0.0,
+        };
+        assert!(pick_fresh_frame(None, 5).is_none());
+        assert!(pick_fresh_frame(Some(mk(5)), 5).is_none());
+        assert!(pick_fresh_frame(Some(mk(4)), 5).is_none());
+        assert_eq!(pick_fresh_frame(Some(mk(6)), 5).unwrap().seq, 6);
+        assert_eq!(pick_fresh_frame(Some(mk(1)), 0).unwrap().seq, 1);
     }
 }

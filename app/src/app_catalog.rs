@@ -203,7 +203,7 @@ fn is_safe_aumid(app_id: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '!'));
     }
     // Non-bang Desktop AppUserModelIDs from `shell:AppsFolder` (e.g. `Brave`,
-    // `Example.EditorIDE`, `electron.app.Editor`). Reject raw doc/script/exe names.
+    // `Example.CodeIDE`, `electron.app.SampleEditor`). Reject raw doc/script/exe names.
     if [
         ".url", ".chm", ".msc", ".bat", ".cmd", ".ps1", ".vbs", ".js", ".msi", ".scr", ".lnk",
         ".exe", ".com",
@@ -641,8 +641,8 @@ mod tests {
         assert!(is_safe_aumid("Microsoft.Paint_8wekyb3d8bbwe!App"));
         assert!(!is_safe_aumid("Microsoft.WindowsTerminal_8wekyb3d8bbwe!App"));
         assert!(is_safe_aumid("Brave"));
-        assert!(is_safe_aumid("electron.app.Editor"));
-        assert!(is_safe_aumid("Example.EditorIDE"));
+        assert!(is_safe_aumid("electron.app.SampleEditor"));
+        assert!(is_safe_aumid("Example.CodeIDE"));
         assert!(!is_safe_aumid("Microsoft.App!App & calc"));
         assert!(!is_safe_aumid("https://treexy.com/support/"));
         assert!(!is_safe_aumid("googleplaygames://launch/?id=foo"));

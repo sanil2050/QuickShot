@@ -8,6 +8,8 @@ pub enum SubStepStatus {
     Pending,
     InProgress,
     Verified,
+    UserConfirmed,
+    CompletedUnverified,
     Blocked,
 }
 
@@ -114,10 +116,28 @@ impl TaskReconciler {
         if !verified {
             return;
         }
+        self.advance(SubStepStatus::Verified, summary);
+    }
+
+    pub fn record_user_confirmation(&mut self) {
+        self.last_snapshot_id = None;
+        self.advance(SubStepStatus::UserConfirmed, "");
+    }
+
+    pub fn record_completed_unverified(&mut self, summary: &str) {
+        self.last_snapshot_id = None;
+        self.advance(SubStepStatus::CompletedUnverified, summary);
+    }
+
+    pub fn user_confirmed(&self, index: usize) -> bool {
+        self.steps.get(index).is_some_and(|s| s.status == SubStepStatus::UserConfirmed)
+    }
+
+    fn advance(&mut self, status: SubStepStatus, summary: &str) {
         self.active_hiccup = None;
         self.reconcile_attempts = 0;
         if let Some(step) = self.steps.get_mut(self.current_index) {
-            step.status = SubStepStatus::Verified;
+            step.status = status;
             let s = sanitize(summary, 80);
             if !s.is_empty() && step.label.is_empty() {
                 step.label = s;
@@ -181,13 +201,30 @@ impl TaskReconciler {
 
     pub fn context_summary(&self) -> Option<String> {
         let goal = self.goal.as_deref()?;
-        let done = self
+        let verified = self
             .steps
             .iter()
             .filter(|s| s.status == SubStepStatus::Verified)
             .count();
+        let confirmed = self
+            .steps
+            .iter()
+            .filter(|s| s.status == SubStepStatus::UserConfirmed)
+            .count();
+        let unverified = self
+            .steps
+            .iter()
+            .filter(|s| s.status == SubStepStatus::CompletedUnverified)
+            .count();
+        let done = verified + confirmed + unverified;
         let total = self.steps.len();
         let mut out = format!("[TaskState goal=\"{goal}\" done={done}/{total}");
+        if confirmed != 0 {
+            out.push_str(&format!(" user_confirmed={confirmed} verified={verified}"));
+        }
+        if unverified > 0 {
+            out.push_str(&format!(" unverified={unverified}"));
+        }
         if let Some(next) = self.steps.get(self.current_index) {
             out.push_str(&format!(" next=\"{}\"", next.label));
         }
@@ -261,6 +298,19 @@ mod tests {
     }
 
     #[test]
+    fn confirmation_advances_without_claiming_verification_or_reusing_snapshots() {
+        let mut tr = TaskReconciler::new();
+        tr.start_goal("Show details", None, None, vec!["Click".into(), "Inspect".into()]);
+        tr.record_step_result("", false, Some("uia:33"));
+        tr.record_user_confirmation();
+        assert!(tr.user_confirmed(0));
+        assert_eq!(tr.index(), 1);
+        let context = tr.context_summary().unwrap();
+        assert!(context.contains("user_confirmed=1 verified=0"));
+        assert!(!context.contains("uia:33"));
+    }
+
+    #[test]
     fn unverified_step_does_not_advance_progress_but_updates_snapshot() {
         let mut tr = TaskReconciler::new();
         tr.start_goal("Fill form", None, None, vec!["Enter name".into()]);
@@ -268,5 +318,25 @@ mod tests {
         let s = tr.context_summary().unwrap();
         assert!(s.contains("done=0/1"));
         assert!(s.contains("snap=\"uia:9\""));
+    }
+
+    #[test]
+    fn record_completed_unverified_advances_done_without_inflating_verified() {
+        let mut tr = TaskReconciler::new();
+        tr.start_goal(
+            "Draw shape",
+            Some("krita.exe"),
+            Some("w:1:2:3"),
+            vec!["Click brush".into(), "Draw stroke".into()],
+        );
+        tr.record_step_result("", false, Some("uia:7"));
+        tr.record_completed_unverified("Clicked brush");
+        assert_eq!(tr.index(), 1);
+        assert_eq!(tr.steps[0].status, SubStepStatus::CompletedUnverified);
+        let summary = tr.context_summary().unwrap();
+        assert!(summary.contains("done=1/2"));
+        assert!(summary.contains("unverified=1"));
+        assert!(!summary.contains("uia:7"));
+        assert!(!summary.contains(" verified=1"));
     }
 }

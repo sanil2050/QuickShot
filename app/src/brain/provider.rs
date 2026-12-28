@@ -278,12 +278,87 @@ impl Settings {
     }
 
     // Discovery does not fan out into a second Mem0 request.
-    pub(super) fn complete(&self, prompt:String, discovery:bool) -> Result<String, String> {
-        let u = endpoint(&self.endpoint)?;
+    pub(super) fn complete(&self, prompt: String, discovery: bool) -> Result<String, String> {
+        self.complete_with_image(prompt, None, discovery)
+    }
+
+    fn build_complete_body(&self, path: &str, prompt: &str, jpeg_base64: Option<&str>) -> Value {
+        let img = jpeg_base64.filter(|s| !s.is_empty());
+        if let Some(b64) = img {
+            if path.ends_with(":generateContent") {
+                return json!({
+                    "contents": [{
+                        "parts": [
+                            {"text": prompt},
+                            {"inlineData": {"mimeType": "image/jpeg", "data": b64}}
+                        ]
+                    }],
+                    "generationConfig": {"maxOutputTokens": 2048}
+                });
+            }
+            if path.ends_with("/messages") {
+                return json!({
+                    "model": self.model,
+                    "max_tokens": 1024,
+                    "messages": [{
+                        "role": "user",
+                        "content": [
+                            {"type": "text", "text": prompt},
+                            {"type": "image", "source": {"type": "base64", "media_type": "image/jpeg", "data": b64}}
+                        ]
+                    }]
+                });
+            }
+            if path.ends_with("/responses") {
+                return json!({
+                    "model": self.model,
+                    "input": [{
+                        "role": "user",
+                        "content": [
+                            {"type": "input_text", "text": prompt},
+                            {"type": "input_image", "image_url": format!("data:image/jpeg;base64,{b64}")}
+                        ]
+                    }]
+                });
+            }
+            if path.ends_with("/api/generate") {
+                return json!({
+                    "model": self.model,
+                    "prompt": prompt,
+                    "images": [b64],
+                    "stream": false
+                });
+            }
+            if path.ends_with("/api/chat") {
+                return json!({
+                    "model": self.model,
+                    "messages": [{"role": "user", "content": prompt, "images": [b64]}],
+                    "stream": false
+                });
+            }
+            let mut body = json!({
+                "model": self.model,
+                "messages": [{
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": prompt},
+                        {"type": "image_url", "image_url": {"url": format!("data:image/jpeg;base64,{b64}")}}
+                    ]
+                }]
+            });
+            if cloudflare_chat(&self.endpoint)
+                && self.model == "@cf/mistralai/mistral-small-3.1-24b-instruct"
+                && self.effort.trim() != "high"
+            {
+                body["reasoning_effort"] = json!("none");
+            } else if !self.effort.trim().is_empty() {
+                body["reasoning_effort"] = json!(self.effort.trim());
+            }
+            return body;
+        }
         let mut body = json!({"model":self.model,"messages":[{"role":"user","content":prompt}]});
-        let path = u.path().trim_end_matches('/');
         if path.ends_with(":generateContent") {
-            body = json!({"contents":[{"parts":[{"text":prompt}]}]})
+            body = json!({"contents":[{"parts":[{"text":prompt}]}],"generationConfig":{"maxOutputTokens":2048}})
         } else if path.ends_with("/responses") {
             body = json!({"model":self.model,"input":prompt})
         } else if path.ends_with("/messages") {
@@ -301,23 +376,66 @@ impl Settings {
         } else if !self.effort.trim().is_empty() {
             body["reasoning_effort"] = json!(self.effort.trim())
         }
-        let v = post(&self.endpoint, &self.auth, &self.key, body, discovery)?;
-        [
-            "/choices/0/message/content",
-            "/content/0/text",
-            "/candidates/0/content/parts/0/text",
-            "/message/content",
-            "/response",
-            "/output_text",
-            "/output/0/content/0/text",
-            "/output/1/content/0/text",
-            "/result/response",
-        ]
-        .into_iter()
-        .find_map(|path| v.pointer(path)?.as_str().filter(|s| !s.trim().is_empty()))
-        .map(|s| s.chars().take(8000).collect())
-        .ok_or("Provider returned no supported text response".into())
+        body
     }
+
+    pub(super) fn complete_with_image(
+        &self,
+        prompt: String,
+        jpeg_base64: Option<String>,
+        discovery: bool,
+    ) -> Result<String, String> {
+        let u = endpoint(&self.endpoint)?;
+        let path = u.path().trim_end_matches('/');
+        let img = jpeg_base64.as_deref().filter(|s| !s.is_empty());
+        let body = self.build_complete_body(path, &prompt, img);
+        let v = match post(&self.endpoint, &self.auth, &self.key, body, discovery) {
+            Ok(v) => v,
+            Err(e)
+                if img.is_some()
+                    && (e.starts_with("HTTP 400 ")
+                        || e.starts_with("HTTP 415 ")
+                        || e.starts_with("HTTP 422 ")) =>
+            {
+                let text_only = self.build_complete_body(path, &prompt, None);
+                post(&self.endpoint, &self.auth, &self.key, text_only, discovery)?
+            }
+            Err(e) => return Err(e),
+        };
+        extract_response_text(&v).ok_or("Provider returned no supported text response".into())
+    }
+}
+
+fn extract_response_text(v: &Value) -> Option<String> {
+    if let Some(parts) = v
+        .pointer("/candidates/0/content/parts")
+        .and_then(|p| p.as_array())
+    {
+        if let Some(text) = parts.iter().rev().find_map(|part| {
+            if part.get("thought").and_then(|t| t.as_bool()) == Some(true) {
+                return None;
+            }
+            part.get("text")
+                .and_then(|t| t.as_str())
+                .filter(|s| !s.trim().is_empty())
+        }) {
+            return Some(text.chars().take(8000).collect());
+        }
+    }
+    [
+        "/choices/0/message/content",
+        "/content/0/text",
+        "/candidates/0/content/parts/0/text",
+        "/message/content",
+        "/response",
+        "/output_text",
+        "/output/0/content/0/text",
+        "/output/1/content/0/text",
+        "/result/response",
+    ]
+    .into_iter()
+    .find_map(|path| v.pointer(path)?.as_str().filter(|s| !s.trim().is_empty()))
+    .map(|s| s.chars().take(8000).collect())
 }
 
 struct Handle(*mut c_void);
@@ -553,5 +671,74 @@ mod tests {
         assert!(endpoint("http://127.0.0.1:8888").is_ok());
         assert!(endpoint("http://localhost:8080/v1/chat/completions").is_ok());
         assert!(endpoint("http://example.com/v1/chat/completions").is_err());
+    }
+
+    #[test]
+    fn build_complete_body_formats_multimodal_and_text_only_payloads() {
+        let mut cfg = Settings::default();
+        cfg.model = "vision-model".into();
+
+        // OpenAI /chat/completions with image
+        let openai = cfg.build_complete_body("/v1/chat/completions", "Locate icon", Some("AAAA"));
+        assert_eq!(openai["messages"][0]["content"][0]["text"], "Locate icon");
+        assert_eq!(
+            openai["messages"][0]["content"][1]["image_url"]["url"],
+            "data:image/jpeg;base64,AAAA"
+        );
+
+        // Gemini :generateContent with image
+        let gemini = cfg.build_complete_body(
+            "/v1beta/models/gemini:generateContent",
+            "Locate icon",
+            Some("BBBB"),
+        );
+        assert_eq!(gemini["contents"][0]["parts"][0]["text"], "Locate icon");
+        assert_eq!(
+            gemini["contents"][0]["parts"][1]["inlineData"]["mimeType"],
+            "image/jpeg"
+        );
+        assert_eq!(
+            gemini["contents"][0]["parts"][1]["inlineData"]["data"],
+            "BBBB"
+        );
+
+        // Anthropic /messages with image
+        let anthropic = cfg.build_complete_body("/v1/messages", "Locate icon", Some("CCCC"));
+        assert_eq!(anthropic["max_tokens"], 1024);
+        assert_eq!(
+            anthropic["messages"][0]["content"][1]["source"]["data"],
+            "CCCC"
+        );
+
+        // Ollama /api/chat with image
+        let ollama = cfg.build_complete_body("/api/chat", "Locate icon", Some("DDDD"));
+        assert_eq!(ollama["messages"][0]["images"][0], "DDDD");
+        assert_eq!(ollama["stream"], false);
+
+        // Text-only fallback (None)
+        let text_only = cfg.build_complete_body("/v1/chat/completions", "Locate icon", None);
+        assert_eq!(text_only["messages"][0]["content"], "Locate icon");
+    }
+
+    #[test]
+    fn extract_response_text_skips_gemini_thought_parts() {
+        let thinking = json!({
+            "candidates": [{
+                "content": {
+                    "parts": [
+                        {"thought": true, "text": "Internal chain of thought"},
+                        {"text": "{\"rationale\":\"ok\",\"steps\":[]}"}
+                    ]
+                }
+            }]
+        });
+        assert_eq!(
+            extract_response_text(&thinking).as_deref(),
+            Some("{\"rationale\":\"ok\",\"steps\":[]}")
+        );
+        let openai = json!({
+            "choices": [{"message": {"content": "hello"}}]
+        });
+        assert_eq!(extract_response_text(&openai).as_deref(), Some("hello"));
     }
 }

@@ -72,7 +72,82 @@ unsafe fn field(
     Ok(v)
 }
 
-pub(crate) fn begin(target: &FocusedEditable, text: &str, enter: bool) -> Option<u64> {
+// Never serialize previous content. Only a write into an empty field
+// produces a receipt usable by clear_last_text.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ReadPattern {
+    Value,
+    Text,
+}
+pub(crate) struct Baseline {
+    generation: u64,
+    before: Vec<u16>,
+    source: ReadPattern,
+}
+impl Drop for Baseline {
+    fn drop(&mut self) {
+        for v in &mut self.before {
+            unsafe { std::ptr::write_volatile(v, 0) }
+        }
+    }
+}
+
+fn exact_insert(before: &[u16], after: &[u16], inserted: &[u16]) -> bool {
+    if inserted.is_empty() || after.len() != before.len() + inserted.len() {
+        return false;
+    }
+    // All valid insertion offsets lie between the unchanged suffix and prefix.
+    let prefix = before.iter().zip(after).take_while(|(a, b)| a == b).count();
+    let suffix = before
+        .iter()
+        .rev()
+        .zip(after.iter().rev())
+        .take_while(|(a, b)| a == b)
+        .count();
+    (before.len() - suffix..=prefix).any(|at| &after[at..at + inserted.len()] == inserted)
+}
+
+#[test]
+fn only_exact_insertions_count() {
+    assert!(exact_insert(&[1, 2, 3], &[1, 2, 4, 3], &[4]));
+    assert!(exact_insert(&[1, 2, 3], &[1, 2, 1, 2, 3], &[1, 2]));
+    assert!(exact_insert(&[], &[1], &[1]));
+    assert!(!exact_insert(&[1, 2], &[1, 2], &[1]));
+    assert!(!exact_insert(&[1, 2], &[1, 4, 3], &[4]));
+    assert!(!exact_insert(&[1, 2], &[1, 5, 2], &[4]));
+}
+
+unsafe fn read_value(
+    a: &Automation,
+    target: &FocusedEditable,
+    source: ReadPattern,
+) -> Option<Vec<u16>> {
+    a.verify_focus(target).ok()?;
+    let (_, el) = a.saved_focus.as_ref()?;
+    if el.CurrentIsPassword().map_or(true, |v| v.as_bool()) {
+        return None;
+    }
+    let b = match source {
+        ReadPattern::Value => {
+            let p = el
+                .GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
+                .ok()?;
+            if p.CurrentIsReadOnly().map_or(true, |v| v.as_bool()) {
+                return None;
+            }
+            p.CurrentValue().ok()?
+        }
+        ReadPattern::Text => {
+            let p = el
+                .GetCurrentPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId)
+                .ok()?;
+            p.DocumentRange().ok()?.GetText(16385).ok()?
+        }
+    };
+    (b.len() <= 16384).then(|| b.as_wide().to_vec())
+}
+
+pub(crate) fn begin(target: &FocusedEditable, text: &str, enter: bool) -> Option<Baseline> {
     let generation = GENERATION.fetch_add(1, Ordering::AcqRel) + 1;
     if enter
         || text.is_empty()
@@ -84,17 +159,22 @@ pub(crate) fn begin(target: &FocusedEditable, text: &str, enter: bool) -> Option
     let target = target.clone();
     on_ui(move |a| unsafe {
         a.last_text = None;
-        let v = field(a, &target)?;
-        Ok(v.CurrentValue()
-            .is_ok_and(|s| s.is_empty())
-            .then_some(generation))
+        Ok([ReadPattern::Value, ReadPattern::Text]
+            .into_iter()
+            .find_map(|source| {
+                read_value(a, &target, source).map(|before| Baseline {
+                    generation,
+                    before,
+                    source,
+                })
+            }))
     })
     .ok()
     .flatten()
 }
 
 pub(crate) fn record(
-    generation: u64,
+    baseline: Baseline,
     target: &FocusedEditable,
     text: &str,
     guard: &InputGuard,
@@ -102,7 +182,9 @@ pub(crate) fn record(
     let target = target.clone();
     let text = text.to_owned();
     let guard = guard.clone();
+    let generation = baseline.generation;
     on_ui(move |a| unsafe {
+        let expected = text.encode_utf16().collect::<Vec<_>>();
         for i in 0..3 {
             if i > 0 {
                 std::thread::sleep(Duration::from_millis(15));
@@ -110,15 +192,21 @@ pub(crate) fn record(
             if guard.stopped() || GENERATION.load(Ordering::Acquire) != generation {
                 break;
             }
-            let Ok(v) = field(a, &target) else { continue };
-            if v.CurrentValue()
-                .is_ok_and(|s| s.as_wide().iter().copied().eq(text.encode_utf16()))
+            if read_value(a, &target, baseline.source)
+                .is_some_and(|s| exact_insert(&baseline.before, &s, &expected))
             {
                 if a.verify_focus(&target).is_err() {
                     continue;
                 }
                 if guard.stopped() || GENERATION.load(Ordering::Acquire) != generation {
                     break;
+                }
+                if baseline.source != ReadPattern::Value
+                    || !baseline.before.is_empty()
+                    || target.role == "CustomSurface"
+                    || field(a, &target).is_err()
+                {
+                    return Ok(true);
                 }
                 a.last_text = Some(Receipt {
                     generation,

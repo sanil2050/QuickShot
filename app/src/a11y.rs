@@ -4,6 +4,7 @@ pub(crate) mod web;
 pub(crate) mod excel;
 pub(crate) mod modal;
 pub(crate) mod text_edit;
+pub(crate) mod effects;
 mod price;
 use crate::native::{is_browser_process, verify_window_foreground};
 use crate::protocol::{UiElement, WindowIdentity};
@@ -99,8 +100,22 @@ fn is_context_or_owned_popup(expected_hwnd: isize, candidate_root: HWND) -> bool
         if !IsWindowVisible(candidate_root).as_bool() {
             return false;
         }
-        // Sharing a process does not bind two tabs/windows. Require a real owner chain.
-        if !is_popup_menu_class(&window_class_name(candidate_root)) { return false; }
+        let is_browser = crate::native::window_identity(HWND(expected_hwnd as _))
+            .is_some_and(|w| is_browser_process(&w.process));
+        if is_browser {
+            // Sharing a process does not bind two tabs/windows. Require a real owner chain.
+            if !is_popup_menu_class(&window_class_name(candidate_root)) {
+                return false;
+            }
+        } else {
+            let mut expected_pid = 0u32;
+            let mut cand_pid = 0u32;
+            windows::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId(HWND(expected_hwnd as _), Some(&mut expected_pid));
+            windows::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId(candidate_root, Some(&mut cand_pid));
+            if expected_pid == 0 || expected_pid != cand_pid {
+                return false;
+            }
+        }
         let mut owner = candidate_root;
         for _ in 0..12 {
             use windows::Win32::UI::WindowsAndMessaging::{GetWindow, GW_OWNER};
@@ -238,6 +253,8 @@ pub enum PageCheck {
     ExactShopping(String),
     ShoppingAddress(Option<String>),
     BindTab,
+    BeforeNewTab,
+    ConfirmNewTab,
     BindActionTab,
     SameActionTab,
     Query(String),
@@ -575,6 +592,53 @@ pub fn verify_at(hwnd: isize, el: &UiElement, point: Option<(i32,i32)>) -> Resul
         .map_err(|_| "Could not verify target before clicking")?
 }
 
+pub(crate) const NO_EDITABLE_FIELD: &str = "No editable, non-password field confirmed at the requested target";
+
+fn writable_custom(f: &EditableControlFacts) -> bool {
+    (f.control_type == UIA_CustomControlTypeId.0 || f.control_type == UIA_PaneControlTypeId.0)
+        && !f.is_password && f.is_enabled && !f.is_offscreen && f.has_keyboard_focus
+        && f.value_is_readonly != Some(true) && f.text_is_readonly != Some(true)
+        && ((f.has_value_pattern && f.value_is_readonly == Some(false))
+            || (f.has_text_pattern && f.text_is_readonly == Some(false))
+            || f.has_text_edit_pattern)
+}
+
+fn is_explorer_or_shell_process(process: &str) -> bool {
+    let p = process.to_ascii_lowercase();
+    matches!(
+        p.as_str(),
+        "explorer.exe"
+            | "searchhost.exe"
+            | "searchapp.exe"
+            | "cmd.exe"
+            | "powershell.exe"
+            | "pwsh.exe"
+            | "wt.exe"
+            | "windowsterminal.exe"
+            | "conhost.exe"
+            | "bash.exe"
+            | "wsl.exe"
+            | "mintty.exe"
+            | "git-bash.exe"
+    )
+}
+
+fn opaque_custom_surface_allowed(win: &WindowIdentity, f: &EditableControlFacts) -> bool {
+    !is_browser_process(&win.process)
+        && !win.process.eq_ignore_ascii_case("excel.exe")
+        && !is_explorer_or_shell_process(&win.process)
+        && !crate::safety::targets::custom_text(&win.process, &win.title)
+        && (f.control_type == UIA_CustomControlTypeId.0
+            || f.control_type == UIA_PaneControlTypeId.0
+            || f.control_type == UIA_WindowControlTypeId.0
+            || f.control_type == UIA_DocumentControlTypeId.0)
+        && !f.is_password
+        && f.is_enabled
+        && !f.is_offscreen
+        && f.value_is_readonly != Some(true)
+        && f.text_is_readonly != Some(true)
+}
+
 pub fn wait_for_editable_focus(
     expected_win: &WindowIdentity,
     point: Option<(i32, i32)>,
@@ -593,7 +657,7 @@ pub fn wait_for_editable_focus(
         }
         std::thread::sleep(Duration::from_millis(12));
     }
-    Err("No editable, non-password field confirmed at the requested target".into())
+    Err(NO_EDITABLE_FIELD.into())
 }
 
 pub fn check_custom_text_surface(win: &WindowIdentity) -> Result<FocusedEditable, String> {
@@ -601,54 +665,46 @@ pub fn check_custom_text_surface(win: &WindowIdentity) -> Result<FocusedEditable
     if win.process.eq_ignore_ascii_case("excel.exe") {
         return Err("Custom surface typing is disabled for Excel".into());
     }
-    let proc_low = win.process.trim().to_ascii_lowercase();
-    if matches!(
-        proc_low.as_str(),
-        "credentialuibroker.exe"
-            | "consent.exe"
-            | "logonui.exe"
-            | "lockapp.exe"
-            | "keepass.exe"
-            | "keepassxc.exe"
-            | "1password.exe"
-            | "bitwarden.exe"
-            | "lastpass.exe"
-    ) {
-        return Err("Custom surface typing is blocked on credential/security apps".into());
+    if crate::safety::targets::custom_text(&win.process, &win.title) {
+        return Err("Custom surface typing is blocked on credential, security, or financial windows".into());
     }
-    let title_low = win.title.to_ascii_lowercase();
-    if [
-        "password",
-        "passcode",
-        "passphrase",
-        "sign in",
-        "sign-in",
-        "log in",
-        "log-in",
-        "credential",
-        "user account control",
-        "unlock",
-        "otp",
-        "2fa",
-        "credit card",
-        "payment",
-    ]
-    .iter()
-    .any(|kw| title_low.contains(kw))
-    {
-        return Err("Custom surface typing is blocked on sensitive windows".into());
+    match submit(|tx| Request::CheckCustomText(win.clone(), tx)).recv_timeout(TIMEOUT) {
+        Ok(res) => res,
+        Err(_)
+            if !is_browser_process(&win.process)
+                && !is_explorer_or_shell_process(&win.process) =>
+        {
+            verify_window_foreground(win)?;
+            Ok(FocusedEditable {
+                window: win.clone(),
+                token_id: 0,
+                role: "OpaqueCanvas".into(),
+            })
+        }
+        Err(_) => Err("Custom text surface check timed out".into()),
     }
-    submit(|tx| Request::CheckCustomText(win.clone(), tx))
-        .recv_timeout(TIMEOUT)
-        .map_err(|_| "Custom text surface check timed out")?
 }
 
 pub fn verify_editable_still_focused(target: &FocusedEditable) -> Result<(), String> {
-    verify_window_foreground(&target.window)?;
-    if target.role == "CustomSurface" {
-        let _ = check_custom_text_surface(&target.window)?;
-        return verify_window_foreground(&target.window);
+    if target.role == "OpaqueCanvas" {
+        crate::native::verify_window_or_owned_foreground(&target.window)?;
+        if crate::safety::targets::custom_text(&target.window.process, &target.window.title) {
+            return Err("Custom surface typing is blocked on credential, security, or financial windows".into());
+        }
+        if target.token_id == 0 {
+            return Ok(());
+        }
+        let rx = submit(|tx| Request::VerifyFocus(target.clone(), tx));
+        return match rx.recv_timeout(Duration::from_millis(120)) {
+            Ok(Ok(())) => crate::native::verify_window_or_owned_foreground(&target.window),
+            Ok(Err(e)) => Err(e),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                crate::native::verify_window_or_owned_foreground(&target.window)
+            }
+            Err(_) => crate::native::verify_window_or_owned_foreground(&target.window),
+        };
     }
+    verify_window_foreground(&target.window)?;
     let rx = submit(|tx| Request::VerifyFocus(target.clone(), tx));
     // Keep the same UIA identity. Do not queue duplicate COM work on a busy tab.
     let result = match rx.recv_timeout(Duration::from_millis(450)) {
@@ -907,7 +963,7 @@ pub fn resolve_target(name: &str) -> Result<UiElement, String> {
         let request = submit(|tx| if extended { Request::Extended(win.hwnd,tx) } else { Request::Scan(win.hwnd,tx) });
         let (_,els) = request.recv_timeout(TIMEOUT).map_err(|_|"Control lookup timed out")??;
         verify_window_foreground(&win)?;
-        unique_target(name,&els)
+        unique_target_for_process(name, &els, is_browser_process(&win.process))
     };
     let first = scan(prefer_extended);
     if !prefer_extended && first.as_ref().is_err_and(|e: &String| e.starts_with("No matching accessible")) {
@@ -999,20 +1055,50 @@ fn word_match(haystack: &str, needle: &str) -> bool {
     false
 }
 
+fn is_browser_profile_chrome(el: &UiElement) -> bool {
+    if el.y >= 110.0 {
+        return false;
+    }
+    let name = el.name.to_ascii_lowercase();
+    name.contains("personal profile")
+        || name.contains("work profile")
+        || (name.contains("profile") && name.contains("sign in"))
+}
+
+#[allow(dead_code)]
 fn unique_target(name: &str, els: &[UiElement]) -> Result<UiElement, String> {
+    unique_target_for_process(name, els, false)
+}
+
+fn unique_target_for_process(
+    name: &str,
+    els: &[UiElement],
+    is_browser: bool,
+) -> Result<UiElement, String> {
     let name = name.trim().to_lowercase();
     if name.is_empty() || name == "(unnamed)" {
         return Err("Supply a non-empty control name".into());
     }
+    let skip_profile_chrome = is_browser
+        && !name.contains("profile")
+        && !name.contains("edge")
+        && !name.contains("chrome");
     let mut matches: Vec<_> = els
         .iter()
-        .filter(|el| el.name.trim().to_lowercase() == name)
+        .filter(|el| {
+            !(skip_profile_chrome && is_browser_profile_chrome(el))
+                && el.name.trim().to_lowercase() == name
+        })
         .collect();
     matches.retain(|el| is_interactive_role_name(&el.role));
     if matches.is_empty() {
         matches = els
             .iter()
-            .filter(|el| is_interactive_role_name(&el.role) && primary_label(&el.name) == name)
+            .filter(|el| {
+                !(skip_profile_chrome && is_browser_profile_chrome(el))
+                    && is_interactive_role_name(&el.role)
+                    && primary_label(&el.name) == name
+            })
             .collect();
     }
     // Same-name controls must be disambiguated by ID.
@@ -1024,6 +1110,7 @@ fn unique_target(name: &str, els: &[UiElement]) -> Result<UiElement, String> {
 }
 
 struct Snapshot {
+    complete_for_transition: bool,
     window_id: String,
     hwnd: isize,
     epoch: u64,
@@ -1039,10 +1126,12 @@ struct Automation {
     cache: Option<Snapshot>,
     next_id: usize,
     saved_focus: Option<(u64, IUIAutomationElement)>,
+    effect: Option<effects::Sample>,
     last_text: Option<text_edit::Receipt>,
     next_focus_token: u64,
     search_tab: Option<(isize, IUIAutomationElement)>,
     action_tab: Option<(isize, IUIAutomationElement)>,
+    tab_baseline: Option<(isize, Vec<IUIAutomationElement>)>,
     search_inventory: Vec<IUIAutomationElement>,
     result_document: Option<String>,
 }
@@ -1393,11 +1482,13 @@ impl Automation {
             focus_request,
             search_tab: None,
             action_tab: None,
+            tab_baseline: None,
             search_inventory: Vec::new(),
             result_document: None,
             cache: None,
             next_id: 1,
             saved_focus: None,
+            effect: None,
             last_text: None,
             next_focus_token: 1,
         })
@@ -1874,7 +1965,7 @@ impl Automation {
         }
         if !matches!(
             page,
-            PageCheck::BindTab | PageCheck::BindActionTab | PageCheck::SameActionTab
+            PageCheck::BeforeNewTab | PageCheck::ConfirmNewTab | PageCheck::BindTab | PageCheck::BindActionTab | PageCheck::SameActionTab
         ) {
             self.find_document(&root, &page)?;
         }
@@ -1889,6 +1980,10 @@ impl Automation {
     ) -> Result<(), String> {
         let tabs = self.live_controls(root, UIA_TabItemControlTypeId)?;
         let mut active = None;
+        let tracking=matches!(check, Some(PageCheck::BeforeNewTab|PageCheck::ConfirmNewTab));
+        if tracking && tabs.Length().map_err(|_|"Tab inventory unavailable")?>300 {
+            return Err("Too many tabs to verify a new tab".into())
+        }
         let mut inventory = Vec::new();
         let mut rect = RECT::default();
         GetWindowRect(HWND(hwnd as *mut _), &mut rect).map_err(|e| e.to_string())?;
@@ -1911,6 +2006,24 @@ impl Automation {
         let tab = active.ok_or("Cannot identify the active browser tab")?;
         let same=|a:&IUIAutomationElement,b:&IUIAutomationElement|self.api.CompareElements(a,b).is_ok_and(|v|v.as_bool());
         match check {
+            Some(PageCheck::BeforeNewTab) => {
+                self.tab_baseline=Some((hwnd,inventory));
+                self.action_tab=Some((hwnd,tab));
+            }
+            Some(PageCheck::ConfirmNewTab) => {
+                let (h,before)=self.tab_baseline.as_ref().ok_or("No tab snapshot")?;
+                if *h!=hwnd || inventory.len()!=before.len()+1 {return Err("Tab count did not increase by one".into())}
+                for old in before {
+                    if self.api.CompareElements(old,&tab).map_err(|_|"Cannot compare browser tabs")?.as_bool(){
+                        return Err("Selected tab was already open".into())
+                    }
+                }
+                self.action_tab=Some((hwnd,tab.clone()));
+                self.search_tab=Some((hwnd,tab));
+                self.result_document=None;
+                self.search_inventory.clear();
+                self.tab_baseline=None;
+            }
             Some(PageCheck::BindActionTab) => self.action_tab = Some((hwnd, tab)),
             Some(PageCheck::SameActionTab | PageCheck::ExactShopping(_) | PageCheck::ShoppingAddress(_)) => {
                 if !self
@@ -1984,7 +2097,7 @@ impl Automation {
                 }
                 PageCheck::Destination(dest) => url::Url::parse(dest)
                     .is_ok_and(|target| destination_matches(&url, &target)),
-                PageCheck::BindTab | PageCheck::BindActionTab | PageCheck::SameActionTab => false,
+                PageCheck::BeforeNewTab | PageCheck::ConfirmNewTab | PageCheck::BindTab | PageCheck::BindActionTab | PageCheck::SameActionTab => false,
             };
             if !matches { continue; }
             // An embedded document is not proof of the active page.
@@ -2386,14 +2499,33 @@ impl Automation {
                 };
                 ClientToScreen(hwnd, &mut tl).as_bool() && ClientToScreen(hwnd, &mut br).as_bool()
             };
-        let point_in_client_bounds =
-            has_client && x >= tl.x && x < br.x && y >= tl.y && y < br.y;
+        let in_client = has_client && x >= tl.x && x < br.x && y >= tl.y && y < br.y;
+        let in_window_frame = if !is_browser_process(&win.process) {
+            let mut wr = RECT::default();
+            GetWindowRect(hwnd, &mut wr).is_ok()
+                && x >= wr.left + 2
+                && x < wr.right - 2
+                && y >= wr.top + 2
+                && y < wr.bottom - 2
+        } else {
+            false
+        };
+        let point_in_client_bounds = in_client || in_window_frame;
         let point_unobstructed = validate_point(win.hwnd, x, y).is_ok();
 
         let mut is_password_or_secure = false;
         if let Ok(focused) = self.api.GetFocusedElementBuildCache(&self.focus_request) {
             if focused.CachedIsPassword().is_ok_and(|v| v.as_bool()) {
-                is_password_or_secure = true;
+                let inside_or_unknown = focused.CachedBoundingRectangle().map_or(true, |r| {
+                    if r.right <= r.left || r.bottom <= r.top {
+                        true
+                    } else {
+                        x >= r.left - 4 && x < r.right + 4 && y >= r.top - 4 && y < r.bottom + 4
+                    }
+                });
+                if inside_or_unknown {
+                    is_password_or_secure = true;
+                }
             }
         }
         if !is_password_or_secure && point_unobstructed {
@@ -2611,21 +2743,22 @@ impl Automation {
             expected: hwnd,
             found: Vec::new(),
         };
-        let _ = EnumWindows(
+        let enumerated = EnumWindows(
             Some(collect_popups),
             windows::Win32::Foundation::LPARAM(&mut popups as *mut PopupCtx as isize),
         );
+        let mut complete = extended && enumerated.is_ok() && popups.found.len() <= 4;
         for ph in popups.found.into_iter().take(4) {
-            if let Ok(proot) = self.api.ElementFromHandle(HWND(ph as *mut _)) {
-                if let Ok(pfound) = proot.FindAllBuildCache(TreeScope_Descendants, &condition, &self.request) {
-                    for i in 0..pfound.Length().unwrap_or(0).min(120) {
-                        if let Ok(pel) = pfound.GetElement(i) {
-                            if let Some(item) = control(&pel, sw, sh, browser) {
-                                if is_interactive_role_name(&item.role) && interactive_els.len() < 80 {
-                                    interactive_els.push(item);
-                                }
-                            }
-                        }
+            let Ok(pfound) = self.api.ElementFromHandle(HWND(ph as *mut _))
+                .and_then(|root|root.FindAllBuildCache(TreeScope_Descendants, &condition, &self.request))
+            else { complete=false; continue };
+            let Ok(n) = pfound.Length() else {complete=false;continue};
+            complete &= n <= 120;
+            for i in 0..n.min(120) {
+                let Ok(pel) = pfound.GetElement(i) else {complete=false;continue};
+                if let Some(item) = control(&pel, sw, sh, browser) {
+                    if is_interactive_role_name(&item.role) {
+                        if interactive_els.len()<80 {interactive_els.push(item)} else {complete=false}
                     }
                 }
             }
@@ -2638,9 +2771,11 @@ impl Automation {
         let found = root
             .FindAllBuildCache(TreeScope_Descendants, &condition, &self.request)
             .map_err(|e| e.to_string())?;
-        node_count=found.Length().unwrap_or(0);
+        node_count=found.Length().unwrap_or_else(|_|{complete=false;0});
+        complete &= node_count <= max_nodes;
         for i in 0..node_count.min(max_nodes) {
             let Ok(el) = found.GetElement(i) else {
+                complete=false;
                 continue;
             };
             let Some(item) = control(&el, sw, sh, browser) else {
@@ -2654,6 +2789,7 @@ impl Automation {
                 static_els.push(item);
             }
             if !browser && interactive_els.len() + static_els.len() >= limit {
+                complete=false;
                 break;
             }
         }
@@ -2717,6 +2853,7 @@ impl Automation {
             els,
         );
         self.cache = Some(Snapshot {
+            complete_for_transition: complete && !browser,
             window_id: win_id_info.window_id,
             hwnd,
             epoch,
@@ -2808,26 +2945,56 @@ impl Automation {
         win: &WindowIdentity,
     ) -> Result<FocusedEditable, String> {
         verify_window_foreground(win)?;
-        {
-            let el=self.api.GetFocusedElementBuildCache(&self.focus_request).map_err(|_|"Cannot verify focused control")?;
-            let facts = Self::editable_facts(&el, win);
-            if facts.is_password {
-                return Err("Refused to type into a password field".into());
+        let (el, role) = match self.api.GetFocusedElementBuildCache(&self.focus_request) {
+            Ok(el) => {
+                let facts = Self::editable_facts(&el, win);
+                if facts.is_password {
+                    return Err("Refused to type into a password field".into());
+                }
+                if !facts.is_enabled || facts.is_offscreen || !facts.has_keyboard_focus {
+                    return Err("Focused control is disabled, hidden or unfocused".into());
+                }
+                if facts.value_is_readonly == Some(true) || facts.text_is_readonly == Some(true) {
+                    return Err("Focused control is read-only".into());
+                }
+                let role = if writable_custom(&facts) {
+                    "CustomSurface"
+                } else if opaque_custom_surface_allowed(win, &facts) {
+                    "OpaqueCanvas"
+                } else {
+                    return Err(NO_EDITABLE_FIELD.into());
+                };
+                (el, role)
             }
-            if !facts.is_enabled {
-                return Err("Focused control is disabled".into());
+            Err(_) => {
+                if is_browser_process(&win.process)
+                    || win.process.eq_ignore_ascii_case("excel.exe")
+                    || is_explorer_or_shell_process(&win.process)
+                    || crate::safety::targets::custom_text(&win.process, &win.title)
+                {
+                    return Err("Cannot verify focused control".into());
+                }
+                let root = self
+                    .api
+                    .ElementFromHandle(HWND(win.hwnd as _))
+                    .map_err(|_| "Cannot verify focused control")?;
+                if root.CurrentIsPassword().map_or(true, |v| v.as_bool()) {
+                    return Err("Refused to type into a password field".into());
+                }
+                if !root.CurrentIsEnabled().is_ok_and(|v| v.as_bool()) {
+                    return Err("Focused control is disabled, hidden or unfocused".into());
+                }
+                (root, "OpaqueCanvas")
             }
-            if facts.value_is_readonly == Some(true) || facts.text_is_readonly == Some(true) {
-                return Err("Focused control is read-only".into());
-            }
-        }
+        };
         verify_window_foreground(win)?;
         let token_id = self.next_focus_token;
         self.next_focus_token = self.next_focus_token.saturating_add(1);
+        self.saved_focus = Some((token_id, el));
         Ok(FocusedEditable {
             window: win.clone(),
             token_id,
-            role: "CustomSurface".into(),
+            role: role.into(),
         })
     }
 
@@ -2923,12 +3090,37 @@ impl Automation {
         if *saved_id != target.token_id {
             return Err("Editable focus token superseded".into());
         }
+        if target.role == "OpaqueCanvas" {
+            if is_browser_process(&target.window.process)
+                || target.window.process.eq_ignore_ascii_case("excel.exe")
+                || is_explorer_or_shell_process(&target.window.process)
+                || crate::safety::targets::custom_text(&target.window.process, &target.window.title)
+            {
+                return Err("Opaque canvas typing is no longer allowed on this window".into());
+            }
+            if let Ok(current) = self.api.GetFocusedElementBuildCache(&self.focus_request) {
+                let facts = Self::editable_facts(&current, &target.window);
+                if facts.is_password {
+                    return Err("Refused to type into a password field".into());
+                }
+                if !facts.is_enabled || facts.is_offscreen {
+                    return Err("Focused control is disabled or hidden".into());
+                }
+                if facts.value_is_readonly == Some(true) || facts.text_is_readonly == Some(true) {
+                    return Err("Focused control is read-only".into());
+                }
+            }
+            return verify_window_foreground(&target.window);
+        }
         let current = self
             .api
             .GetFocusedElementBuildCache(&self.focus_request)
             .map_err(|_| "Could not read focused control during typing")?;
         let facts = Self::editable_facts(&current, &target.window);
-        if !Self::writable_target(&current, &target.window, &facts) {
+        let writable=if target.role=="CustomSurface" {
+            writable_custom(&facts)
+        } else { Self::writable_target(&current, &target.window, &facts) };
+        if !writable {
             return Err("Focused control is no longer writable".into());
         }
         let same_el = self
@@ -3396,6 +3588,50 @@ mod tests {
     }
 
     #[test]
+    fn unique_target_for_process_skips_browser_profile_chrome() {
+        let profile = UiElement {
+            id: 1,
+            role: "Button".into(),
+            name: "Sign in; Personal profile".into(),
+            x: 940.0,
+            y: 42.0,
+            w: 32.0,
+            h: 32.0,
+        };
+        let page_signin = UiElement {
+            id: 2,
+            role: "Button".into(),
+            name: "Sign in".into(),
+            x: 820.0,
+            y: 260.0,
+            w: 90.0,
+            h: 34.0,
+        };
+        let els = [profile.clone(), page_signin.clone()];
+        let picked = unique_target_for_process("Sign in", &els, true).unwrap();
+        assert_eq!(picked.id, 2);
+
+        // Non-browser keeps the full candidate list, and explicit profile queries still match.
+        let picked_non_browser =
+            unique_target_for_process("Sign in", &[profile.clone()], false).unwrap();
+        assert_eq!(picked_non_browser.id, 1);
+        assert!(unique_target_for_process("Sign in", &[profile.clone()], true).is_err());
+        let picked_profile =
+            unique_target_for_process("Sign in; Personal profile", &els, true).unwrap();
+        assert_eq!(picked_profile.id, 1);
+
+        // Lower y (>= 110) is not treated as browser top chrome.
+        let low_profile = UiElement { y: 180.0, ..profile };
+        assert!(!is_browser_profile_chrome(&low_profile));
+        let work_profile = UiElement {
+            name: "Work profile".into(),
+            y: 20.0,
+            ..low_profile
+        };
+        assert!(is_browser_profile_chrome(&work_profile));
+    }
+
+    #[test]
     fn taskbar_alias_is_scoped_and_never_matches_unknown_controls() {
         let mut e = UiElement { id:1, role:"Button".into(), name:"File Explorer pinned".into(),
             x:1.,y:2.,w:3.,h:4. };
@@ -3450,6 +3686,72 @@ mod tests {
         let mut word_no_pattern = base_facts(UIA_DocumentControlTypeId);
         word_no_pattern.is_word_process = true;
         assert!(!is_verified_writable(&word_no_pattern));
+    }
+
+    #[test]
+    fn opaque_custom_surface_allows_cad_and_blocks_sensitive_browsers_shells() {
+        let win = |process: &str, title: &str| WindowIdentity {
+            window_id: WindowIdentity::encode_id(0x901, 90, 99),
+            hwnd: 0x901,
+            pid: 90,
+            create_time: 99,
+            process: process.into(),
+            title: title.into(),
+            is_foreground: true,
+        };
+        let blender = win("blender.exe", "Blender");
+        for ct in [
+            UIA_CustomControlTypeId,
+            UIA_PaneControlTypeId,
+            UIA_WindowControlTypeId,
+            UIA_DocumentControlTypeId,
+        ] {
+            let mut f = base_facts(ct);
+            f.has_keyboard_focus = false;
+            assert!(opaque_custom_surface_allowed(&blender, &f), "expected allowed for {ct:?}");
+        }
+
+        let pane = base_facts(UIA_PaneControlTypeId);
+        // Reject non-container control types.
+        assert!(!opaque_custom_surface_allowed(&blender, &base_facts(UIA_ButtonControlTypeId)));
+        // Reject browsers, Excel, Explorer, shells, and sensitive apps/titles.
+        for proc_name in [
+            "chrome.exe",
+            "msedge.exe",
+            "excel.exe",
+            "explorer.exe",
+            "searchhost.exe",
+            "cmd.exe",
+            "powershell.exe",
+            "pwsh.exe",
+            "wt.exe",
+            "windowsterminal.exe",
+            "conhost.exe",
+            "bash.exe",
+            "wsl.exe",
+            "mintty.exe",
+            "git-bash.exe",
+        ] {
+            assert!(!opaque_custom_surface_allowed(&win(proc_name, "Workspace"), &pane), "{proc_name}");
+        }
+        assert!(!opaque_custom_surface_allowed(&win("blender.exe", "Bank Transfer"), &pane));
+        assert!(!opaque_custom_surface_allowed(&win("1password.exe", "Vault"), &pane));
+        // Reject password, disabled, offscreen, or readonly facts.
+        let mut pw = pane.clone();
+        pw.is_password = true;
+        assert!(!opaque_custom_surface_allowed(&blender, &pw));
+        let mut dis = pane.clone();
+        dis.is_enabled = false;
+        assert!(!opaque_custom_surface_allowed(&blender, &dis));
+        let mut off = pane.clone();
+        off.is_offscreen = true;
+        assert!(!opaque_custom_surface_allowed(&blender, &off));
+        let mut ro_val = pane.clone();
+        ro_val.value_is_readonly = Some(true);
+        assert!(!opaque_custom_surface_allowed(&blender, &ro_val));
+        let mut ro_txt = pane.clone();
+        ro_txt.text_is_readonly = Some(true);
+        assert!(!opaque_custom_surface_allowed(&blender, &ro_txt));
     }
 
     #[test]
@@ -3563,6 +3865,18 @@ mod tests {
         button.has_value_pattern = true;
         button.value_is_readonly = Some(false);
         assert!(!is_verified_writable(&button));
+        assert!(!writable_custom(&button));
+        let mut custom = button;
+        custom.control_type = UIA_CustomControlTypeId.0;
+        custom.has_value_pattern = true;
+        custom.value_is_readonly = Some(false);
+        assert!(writable_custom(&custom));
+        custom.value_is_readonly = None;
+        assert!(!writable_custom(&custom));
+        custom.has_text_edit_pattern = true;
+        assert!(writable_custom(&custom));
+        custom.is_password = true;
+        assert!(!writable_custom(&custom));
     }
 
     #[test]
@@ -3772,3 +4086,4 @@ mod tests {
             "Without snapshot_id, got {imp}"
         );
     }
+

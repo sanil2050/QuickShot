@@ -167,3 +167,40 @@ test("only the inspected HTTPS link can supply destination evidence",()=>{
     f.inspect()
     assert(!f.act("href","click"))
 })
+
+test("an explicitly controlled panel opening verifies a plain button without repeating input",()=>{
+    for(const mode of ["open","delayed","unrelated","duplicate","replaced","retarget","covered","tab"]){
+        const f=fixture("BUTTON","button")
+        f.attrs["aria-label"]="Details"
+        f.attrs["aria-controls"]="panel"
+        const doc=f.env.document
+        let node={...f.el,ownerDocument:doc,hidden:true,contains:()=>false}
+        doc.querySelectorAll=selector=>selector==='[id="panel"]'?(mode==="duplicate"?[node,node]:[node]):[f.el]
+        f.el.click=()=>{
+            f.state.clicks++
+            if(mode==="replaced")node={...node}
+            if(mode==="retarget")f.attrs["aria-controls"]="other"
+            if(mode==="covered")f.state.hidden=true
+            if(mode==="tab")f.state.focused=false
+            if(!["delayed","unrelated"].includes(mode))node.hidden=false
+        }
+        f.inspect()
+        assert(f.act("check","click"))
+        assert(f.act("act","click"))
+        assert.equal(f.act("after","click"),["open","covered"].includes(mode),mode)
+        if(mode==="delayed"){
+            node.hidden=false
+            assert(f.act("after","click"))
+        }
+        assert.equal(f.state.clicks,1)
+    }
+})
+test("a changed panel binding before click gets no input",()=>{
+    const f=fixture("BUTTON","button")
+    f.attrs["aria-label"]="Details"
+    f.attrs["aria-controls"]="one"
+    f.inspect()
+    f.attrs["aria-controls"]="two"
+    assert(!f.act("act","click"))
+    assert.equal(f.state.clicks,0)
+})

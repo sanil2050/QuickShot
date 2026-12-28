@@ -57,46 +57,54 @@ pub(crate) fn parse(raw: &str) -> Option<Goal> {
                 break;
             }
         }
+        let blocked_always = |t: &str| {
+            matches!(
+                t,
+                "not"
+                    | "never"
+                    | "without"
+                    | "or"
+                    | "and"
+                    | "delete"
+                    | "remove"
+                    | "close"
+                    | "save"
+                    | "exit"
+                    | "send"
+                    | "buy"
+                    | "pay"
+                    | "submit"
+                    | "install"
+                    | "run"
+                    | "password"
+                    | "login"
+                    | "account"
+                    | "browser"
+                    | "chrome"
+                    | "edge"
+                    | "filemanager"
+            )
+        };
         if name.is_empty()
             || name.len() > 48
             || !name
                 .chars()
                 .all(|c| c.is_alphanumeric() || " -&".contains(c))
-            || name.split_whitespace().any(|t| {
-                matches!(
-                    t,
-                    "not"
-                        | "never"
-                        | "without"
-                        | "or"
-                        | "and"
-                        | "delete"
-                        | "remove"
-                        | "close"
-                        | "save"
-                        | "exit"
-                        | "send"
-                        | "buy"
-                        | "pay"
-                        | "submit"
-                        | "install"
-                        | "run"
-                        | "password"
-                        | "login"
-                        | "settings"
-                        | "account"
-                        | "new"
-                        | "browser"
-                        | "chrome"
-                        | "edge"
-                        | "filemanager"
-                )
-            })
+            || name.split_whitespace().any(blocked_always)
             || path.iter().any(|p| p == name)
         {
             return None;
         }
         path.push(name.to_string());
+    }
+    let multi_step = path.len() > 1;
+    if !multi_step
+        && path.iter().any(|part| {
+            part.split_whitespace()
+                .any(|t| matches!(t, "settings" | "new"))
+        })
+    {
+        return None;
     }
     if path.len() > 4
         || (locate && (path.len() != 1 || !explicit))
@@ -168,12 +176,27 @@ mod tests {
             ["layout", "insert"]
         );
         assert!(parse("Find Line in the ribbon").unwrap().locate);
+        assert_eq!(
+            parse("Open File > New").unwrap().path,
+            ["file", "new"]
+        );
+        assert_eq!(
+            parse("Open View > Settings").unwrap().path,
+            ["view", "settings"]
+        );
+        assert_eq!(
+            parse("Navigate to Tools > Settings").unwrap().path,
+            ["tools", "settings"]
+        );
         for q in [
             "Open Chrome then search for Rust",
             "Open new tab",
+            "Open settings",
             "Open Paint",
             "Don't open View menu",
             "Open View > delete",
+            "Open File > Delete",
+            "Open Tools > password",
             "Open View > View",
             "Find a file",
             "open menu >",

@@ -1,7 +1,7 @@
 1 ICON "assets/quickshot.ico"
 1 VERSIONINFO
-FILEVERSION 1,0,0,0
-PRODUCTVERSION 1,0,0,0
+FILEVERSION 1,1,0,0
+PRODUCTVERSION 1,1,0,0
 FILETYPE 1
 BEGIN
   BLOCK "StringFileInfo"
@@ -10,12 +10,12 @@ BEGIN
     BEGIN
       VALUE "CompanyName", "Sanil Mishra (sanil2050)"
       VALUE "FileDescription", "QuickShot - Windows AI Desktop Agent"
-      VALUE "FileVersion", "1.0.0"
+      VALUE "FileVersion", "1.1.0"
       VALUE "InternalName", "QuickShot"
       VALUE "LegalCopyright", "Copyright (c) 2026 Sanil Mishra (sanil2050). Apache-2.0 License."
       VALUE "OriginalFilename", "QuickShot.exe"
       VALUE "ProductName", "QuickShot"
-      VALUE "ProductVersion", "1.0.0"
+      VALUE "ProductVersion", "1.1.0"
     END
   END
   BLOCK "VarFileInfo"

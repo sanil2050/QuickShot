@@ -3,16 +3,16 @@ use std::fs;
 use std::path::PathBuf;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-// Cursor, capture and audio defaults.
+// === QuickShot motion, capture, and audio tuning constants ===
 pub const CURSOR_SPEED_DELIBERATE_PTS_PER_SEC: f64 = 2600.0;
 pub const CURSOR_SPEED_BALANCED_PTS_PER_SEC: f64 = 5200.0;
 pub const CURSOR_SPEED_MIN_PTS_PER_SEC: f64 = 1.0;
 pub const CURSOR_IMMEDIATE_CUTOFF_PTS_PER_SEC: f64 = 5200.0;
 pub const CURSOR_LOG_SCALE_PTS: f64 = 100.0;
 pub const CURSOR_LOG_REF_PTS: f64 = 600.0;
-pub const CURSOR_LOG_DENOM: f64 = 1.9459101490553132; // ln(7) = log1p(600/100), _DAT_140acede0
+pub const CURSOR_LOG_DENOM: f64 = 1.9459101490553132; // ln(7) = log1p(600/100)
 pub const CURSOR_SPRING_OMEGA: f64 = 7.0;
-pub const CURSOR_SPRING_NORM: f64 = 0.9927049442755639; // 1 - 8*exp(-7), DAT_140acede8
+pub const CURSOR_SPRING_NORM: f64 = 0.9927049442755639; // 1 - 8*exp(-7)
 
 pub const CAPTURE_DEFAULT_FPS: f32 = 60.0;
 pub const CAPTURE_MIN_FPS: f32 = 0.2;
@@ -150,7 +150,8 @@ pub enum CursorEasing {
     Smoothstep,
 }
 
-/// Calculate the animation duration and easing for the requested distance.
+/// Computes cursor flight duration and easing curve using logarithmic distance scaling
+/// for pointer moves and linear duration scaling for drags and explicit-speed moves.
 pub fn cursor_flight_plan(
     dist_px: f64,
     dpi_scale: f64,
@@ -202,20 +203,20 @@ pub fn cursor_flight_plan(
     (Duration::from_secs_f64(secs.max(0.0)), CursorEasing::Spring)
 }
 
-/// Critically-damped spring ease-out
+/// Critically-damped spring ease-out (`omega = 7.0`).
 pub fn ease_spring_critically_damped(t: f64) -> f64 {
     let u = t.clamp(0.0, 1.0);
     let wt = CURSOR_SPRING_OMEGA * u;
     ((1.0 - (-wt).exp() * (1.0 + wt)) / CURSOR_SPRING_NORM).clamp(0.0, 1.0)
 }
 
-/// Cubic smoothstep ease
+/// Cubic smoothstep ease used for drags and explicit-speed moves.
 pub fn ease_smoothstep(t: f64) -> f64 {
     let u = t.clamp(0.0, 1.0);
     u * u * (3.0 - 2.0 * u)
 }
 
-/// Clamps capture frame rate to `[0.2, 1000.0]` with NaN/Inf fallback to `60.0`
+/// Clamps capture frame rate to `[0.2, 1000.0]` with NaN/Inf fallback to `60.0`.
 pub fn clamp_capture_fps(fps: f32) -> f32 {
     if !fps.is_finite() {
         CAPTURE_DEFAULT_FPS
@@ -224,7 +225,7 @@ pub fn clamp_capture_fps(fps: f32) -> f32 {
     }
 }
 
-/// Effective display-capped FPS
+/// Effective display-capped FPS.
 #[allow(dead_code)]
 pub fn effective_capture_fps(configured_fps: f32, display_hz: f32) -> f32 {
     let cfg = clamp_capture_fps(configured_fps);
@@ -236,14 +237,14 @@ pub fn effective_capture_fps(configured_fps: f32, display_hz: f32) -> f32 {
     cfg.min(CAPTURE_DEFAULT_FPS.min(hz)).floor().max(1.0)
 }
 
-/// Returns `(min_interval_secs, jitter_tolerance_secs)`
+/// Returns `(min_interval_secs, jitter_tolerance_secs)` for capture frame pacing.
 pub fn frame_send_pacing_secs(target_fps: f32, capture_fps: f32) -> (f32, f32) {
     let tf = clamp_capture_fps(target_fps);
     let cf = clamp_capture_fps(capture_fps).max(1.0);
     (1.0 / tf, 0.5 / cf)
 }
 
-/// Scales dimensions so max edge <= `max_edge.clamp(256, 8192)`, both even and <= `8192`
+/// Scales dimensions so max edge <= `max_edge.clamp(256, 8192)`, both even and <= `8192`.
 pub fn scale_to_even_max_edge(src_w: u32, src_h: u32, max_edge: u32) -> (u32, u32) {
     let sw = src_w.max(2) as f64;
     let sh = src_h.max(2) as f64;
@@ -512,6 +513,9 @@ pub enum ActionCommand {
         #[serde(default)]
         title: Option<String>,
     },
+    // Only the local utterance parser can request this compound operation.
+    #[serde(skip)]
+    NewTabSearch { query: String },
     #[serde(alias="site_search")]
     BrowserSearch {
         query: String,
@@ -715,6 +719,7 @@ impl ActionCommand {
                 format!("Open search result #{n} in the same browser")
             }
             Self::OpenSearchResult { .. } => "Open the matching result in the same browser".into(),
+            Self::NewTabSearch { query } => format!("Search a new browser tab for {query}"),
             Self::BrowserSearch { query } => format!("Search browser for “{query}”"),
             Self::FocusWindow { window_id, title } => match (
                 window_id.as_deref().filter(|s| !s.trim().is_empty()),
@@ -1338,6 +1343,7 @@ pub(crate) fn overlay_request(text:&str)->bool {
     let lower=text.to_ascii_lowercase();
     let words:Vec<_>=lower.split(|c:char|!c.is_alphanumeric()).filter(|s|!s.is_empty()).collect();
     if words.iter().any(|s|matches!(*s,"screenshot"|"screenshots"|"photo"|"image"|"document"|"canvas")) && !words.contains(&"overlay") {return false;}
+    if words.iter().any(|s|matches!(*s,"autocad"|"blender"|"paint"|"mspaint"|"krita"|"photoshop"|"figma"|"gimp"|"excel"|"word"|"notepad"|"chrome"|"edge"|"firefox"|"brave")) && !words.contains(&"overlay") {return false;}
     if lower.contains(" on screen") && (lower.starts_with("what is ")||lower.contains(" + ")){return true;}
     if words.first()==Some(&"annotate"){return true;}
     let has_verb = words.iter().any(|w|matches!(*w,"write"|"draw"|"sketch"|"annotate"|"mark"|"label"|"underline"|"circle"|"highlight"|"box"|"arrow"));
@@ -1360,9 +1366,52 @@ pub(crate) fn overlay_request(text:&str)->bool {
     EXPLICIT_PHRASES.iter().any(|p| spaced.contains(p))
 }
 
+#[test]
+fn preserves_only_the_new_tab_search_terms(){
+    for s in ["Search for Reddit in new tab.","Please search Reddit in a new tab!", "Open a new tab and search for Reddit.", "Open Reddit in new tab."] {
+        assert_eq!(new_tab_query(s).as_deref(),Some("Reddit"), "{s}");
+    }
+    assert_eq!(new_tab_query("Open Intel Gaming website in new tab.").as_deref(), Some("Intel Gaming"));
+    for s in ["Search for Reddit","Are you listening?","Don't search for Reddit in new tab.","Search for Reddit then click login in new tab.","Open it in new tab.","Open a new tab in new tab.","Open tab in new tab."] {
+        assert!(new_tab_query(s).is_none(), "{s}");
+    }
+    assert!(!overlay_request("You do whatever you want, just draw a line on the screen. Using in AutoCAD."));
+}
+
+pub(crate) fn new_tab_query(raw: &str) -> Option<String> {
+    if raw.len()>512 || raw.chars().any(char::is_control) || raw.trim_end().ends_with('?') { return None; }
+    let request = polite_request(raw);
+    let lower = request.to_ascii_lowercase();
+    let query = ["search for ", "search ", "find ", "look up ", "open ", "go to "].iter().find_map(|prefix|{
+        let tail = lower.strip_prefix(prefix)?;
+        [" in a new tab"," in new tab"," on a new tab"," on new tab"].iter().find_map(|suffix|{
+            let term = tail.strip_suffix(suffix)?;
+            Some(&request[prefix.len()..prefix.len()+term.len()])
+        })
+    }).or_else(|| ["open a new tab and search for ","open new tab and search for ",
+        "in a new tab search for ","in a new tab, search for ","search in a new tab for "]
+        .iter().find_map(|p|lower.starts_with(p).then(||&request[p.len()..])))?;
+    let mut query = query.trim_end_matches(',').trim();
+    for suffix in [" website", " site"] {
+        if query.to_ascii_lowercase().ends_with(suffix) {
+            query = query[..query.len() - suffix.len()].trim();
+        }
+    }
+    let low=query.to_ascii_lowercase();
+    if query.is_empty()
+        || matches!(low.as_str(), "a" | "the" | "it" | "this" | "that" | "new tab" | "a new tab" | "tab")
+        || query.contains("://")
+        || [" and then "," then "," and open "," and click "," and delete "," and close ",";"].iter().any(|s|low.contains(s))
+    {
+        return None;
+    }
+    Some(query.to_owned())
+}
+
 pub(crate) fn desktop_request(text: &str, process: Option<&str>) -> Option<ActionCommand> {
     use ActionCommand as A;
     if overlay_request(text) { return None; }
+    if let Some(query)=new_tab_query(text){return Some(A::NewTabSearch{query});}
     if text.len() > 180 || text.chars().any(char::is_control) || text.trim().ends_with('?') {return None;}
     let req = polite_request(text).to_ascii_lowercase();
     if process.is_some_and(|p| p.eq_ignore_ascii_case("mspaint.exe")) {

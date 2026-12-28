@@ -249,6 +249,33 @@ pub fn verify_window_foreground(expected: &WindowIdentity) -> Result<(), String>
     Ok(())
 }
 
+/// Like `verify_window_foreground`, but for non-browser, non-Excel, non-protected apps
+/// allows same-PID/create_time owned floating windows (e.g. AutoCAD Dynamic Input /
+/// command-line autocomplete or CapCut palettes) as long as their title is not sensitive.
+pub fn verify_window_or_owned_foreground(expected: &WindowIdentity) -> Result<(), String> {
+    verify_window_alive(expected)?;
+    let fg = unsafe { GetForegroundWindow() };
+    if fg.0 as isize == expected.hwnd {
+        return Ok(());
+    }
+    if !fg.0.is_null()
+        && !is_browser_process(&expected.process)
+        && !expected.process.eq_ignore_ascii_case("excel.exe")
+        && !crate::safety::targets::protected_app(&expected.process)
+    {
+        if let Some((pid, create_time, process)) = process_identity(fg) {
+            if pid == expected.pid
+                && create_time == expected.create_time
+                && process == expected.process
+                && !crate::safety::targets::custom_text(&expected.process, &window_title(fg))
+            {
+                return Ok(());
+            }
+        }
+    }
+    Err("Foreground changed. Inspect or focus the intended window again.".into())
+}
+
 pub fn verify_window_id_foreground(window_id: &str) -> Result<WindowIdentity, String> {
     let (hwnd_val, pid, create_time) =
         WindowIdentity::parse_id(window_id).ok_or("Invalid window_id format")?;

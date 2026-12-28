@@ -13,16 +13,16 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WM_XBUTTONDOWN,
 };
 
-/// Double-Escape confirmation window
+/// Double-Escape confirmation window (1000 ms).
 pub const DOUBLE_ESCAPE_WINDOW_MS: u64 = 1000;
 
-/// High-byte prefix for QuickShot's synthetic mouse events
+/// High-byte prefix for QuickShot's synthetic mouse events.
 pub const SYNTHETIC_MOUSE_TAG_PREFIX: usize = 0xB400_0000;
 pub const SYNTHETIC_MOUSE_TAG_MASK: usize = 0xFF00_0000;
 
 static SYNTHETIC_KB_TAG: OnceLock<usize> = OnceLock::new();
 
-/// Per-process random nonzero `dwExtraInfo` tag for synthetic keyboard input
+/// Per-process random nonzero `dwExtraInfo` tag for synthetic keyboard input.
 pub fn synthetic_keyboard_tag() -> usize {
     *SYNTHETIC_KB_TAG.get_or_init(|| {
         let mut x = SystemTime::now()
@@ -48,7 +48,7 @@ pub fn synthetic_keyboard_tag() -> usize {
     })
 }
 
-/// Synthetic mouse `dwExtraInfo` tag carrying the `0xB400_0000` high-byte prefix
+/// Synthetic mouse `dwExtraInfo` tag carrying the `0xB400_0000` high-byte prefix.
 pub fn synthetic_mouse_tag() -> usize {
     SYNTHETIC_MOUSE_TAG_PREFIX | (synthetic_keyboard_tag() & 0x00FF_FFFF)
 }
@@ -64,7 +64,7 @@ pub enum DoubleEscapeOutcome {
     Triggered,
 }
 
-/// Double-Escape state machine
+/// Double-Escape kill-switch state machine.
 #[derive(Debug, Clone)]
 pub struct DoubleEscapeTracker {
     window_ms: u64,
@@ -95,7 +95,7 @@ impl DoubleEscapeTracker {
     }
 }
 
-/// Unwraps 32-bit `KBDLLHOOKSTRUCT.time` against `GetTickCount64()`
+/// Unwraps 32-bit `KBDLLHOOKSTRUCT.time` against `GetTickCount64()`.
 fn unwrap_hook_timestamp_ms(event_time: u32) -> u64 {
     let tick = unsafe { GetTickCount64() };
     let delta = (tick as u32).wrapping_sub(event_time) as i32 as i64;
@@ -312,6 +312,8 @@ unsafe extern "system" fn mouse_hook_proc(
 
 /// Evaluates whether an incoming ActionCommand is safe, needs caution, or requires
 /// explicit human confirmation before execution. Treats screen text as untrusted.
+pub(crate) mod targets;
+
 pub fn assess_risk(
     cmd: &ActionCommand,
     foreground_title: &str,
@@ -333,11 +335,12 @@ pub fn assess_risk(
                 "auth", "2fa", "mfa", "otp", "token", "secret", "api key", "ssn",
                 "account", "security", "permission", "admin", "uac", "uninstall",
             ];
-            let has_sensitive = sensitive_terms.iter().any(|t| contains_phrase(&low, t))
+            let has_sensitive = targets::visual("", foreground_title, label)
+                || sensitive_terms.iter().any(|t| contains_phrase(&low, t))
                 || ["password", "credential", "payment", "checkout", "sign in", "log in", "uac"]
                     .iter()
                     .any(|t| contains_phrase(&title_low, t));
-            if let Some(verb) = find_risky_click_verb(&low) {
+            if let Some(verb) = find_risky_click_verb(label) {
                 RiskAssessment {
                     level: RiskLevel::HighRisk,
                     reason: format!("Visual coordinate click on “{label}” contains high-risk action \"{verb}\""),
@@ -482,8 +485,7 @@ pub fn assess_risk(
                 "{} {}",
                 label.as_deref().unwrap_or(""),
                 matched_element.map(|e| e.name.as_str()).unwrap_or("")
-            )
-            .to_ascii_lowercase();
+            );
 
             if let Some(verb) = find_risky_click_verb(&combined) {
                 return RiskAssessment {
@@ -558,7 +560,7 @@ pub fn assess_risk(
                 reason: "Animated cursor click on tab or window button".into(),
             }
         }
-        ActionCommand::BrowserSearch { query } | ActionCommand::OpenSearchResult { query, .. } => {
+        ActionCommand::NewTabSearch { query } | ActionCommand::BrowserSearch { query } | ActionCommand::OpenSearchResult { query, .. } => {
             let lower = query.to_ascii_lowercase();
             let dangerous_patterns = [
                 "rm ",
@@ -595,7 +597,7 @@ pub fn assess_risk(
         | ActionCommand::RightClickTarget { name }
         | ActionCommand::DoubleClickTarget { name } => {
             let target_name = matched_element.map_or(name.as_str(), |el| el.name.as_str());
-            let lower = target_name.to_ascii_lowercase();
+            let lower = targets::words(target_name);
             if let Some(verb) = find_risky_click_verb(&lower) {
                 return RiskAssessment {
                     level: RiskLevel::HighRisk,
@@ -737,10 +739,13 @@ fn contains_phrase(text: &str, phrase: &str) -> bool {
 }
 
 fn find_risky_click_verb(text: &str) -> Option<&'static str> {
-    let low = text.to_ascii_lowercase();
+    let low = targets::words(text);
     let risky = [
         "confirm order",
         "place order",
+        "confirm purchase",
+        "wipe",
+        "allow access",
         "shut down",
         "checkout",
         "uninstall",
@@ -1013,3 +1018,4 @@ mod tests {
         };
         assert!(assess_risk(&cmd, "Demo - Google Chrome", None).level == RiskLevel::HighRisk);
     }
+

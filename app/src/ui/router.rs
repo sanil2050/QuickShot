@@ -421,9 +421,63 @@ fn zoom_command(s: &str) -> Option<A> {
     })
 }
 
+fn slow_scroll_command(s: &str) -> Option<A> {
+    let delta_y = match s {
+        "scroll slowly until i tell you to stop"
+        | "scroll slowly until i stop"
+        | "keep scrolling slowly"
+        | "scroll down slowly until i tell you to stop"
+        | "scroll down slowly until i stop"
+        | "keep scrolling"
+        | "keep scrolling down" => -60,
+        "scroll up slowly until i tell you to stop"
+        | "scroll up slowly until i stop"
+        | "keep scrolling up"
+        | "keep scrolling up slowly" => 60,
+        _ => return None,
+    };
+    Some(A::Scroll {
+        x: None,
+        y: None,
+        delta_y,
+        window_id: None,
+    })
+}
+
 // Keep no-tool fallback intentionally small. Never interpret a transcript as
 // coordinates, keystrokes, content to type, a URL, or a path.
+fn normalize_hinglish_devanagari(text: &str) -> std::borrow::Cow<'_, str> {
+    if !text.chars().any(|c| ('\u{0900}'..='\u{097F}').contains(&c)) {
+        return std::borrow::Cow::Borrowed(text);
+    }
+    let clean: String = text
+        .chars()
+        .filter(|c| !matches!(c, '।' | '.' | '!' | '?' | ','))
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let mapped = match clean.as_str() {
+        "ओपन फाइल मैनेजर" | "फाइल मैनेजर खोलो" | "ओपन फाइल एक्सप्लोरर" | "फाइल एक्सप्लोरर खोलो" => {
+            "open file manager"
+        }
+        "ओपन कैपकट" | "कैपकट खोलो" => "open capcut",
+        "गो टू डाउनलोड्स" | "ओपन डाउनलोड्स" | "डाउनलोड्स खोलो" => "open downloads",
+        "ओपन क्रोम" | "ओपन गूगल क्रोम" | "क्रोम खोलो" => "open chrome",
+        "ओपन एज" | "ओपन माइक्रोसॉफ्ट एज" | "एज खोलो" => "open edge",
+        "ओपन पेंट" | "पेंट खोलो" => "open paint",
+        "ओपन नोटपैड" | "नोटपैड खोलो" => "open notepad",
+        "ओपन ब्लेंडर" | "ब्लेंडर खोलो" => "open blender",
+        "ओपन ऑटोकैड" | "ऑटोकैड खोलो" => "open autocad",
+        "ओपन एक्सेल" | "एक्सेल खोलो" => "open excel",
+        _ => return std::borrow::Cow::Owned(clean),
+    };
+    std::borrow::Cow::Borrowed(mapped)
+}
+
 pub(super) fn review_proposal(text:&str, process:&str)->Option<A> {
+    let text = normalize_hinglish_devanagari(text);
+    let text = text.as_ref();
     if text.len()>256 || text.chars().any(char::is_control) || text.trim().ends_with('?') {return None;}
     if process.eq_ignore_ascii_case("excel.exe") {
         if let Some(cmd) = crate::brain::excel::range_intent(text) { return Some(cmd); }
@@ -448,6 +502,9 @@ pub(super) fn review_proposal(text:&str, process:&str)->Option<A> {
         return Some(cmd);
     }
     if let Some(cmd) = zoom_command(s) {
+        return Some(cmd);
+    }
+    if let Some(cmd) = slow_scroll_command(s) {
         return Some(cmd);
     }
     if matches!(s, "scroll down" | "scroll down the page" | "scroll down the web page" | "scroll through the page" | "scroll through the web page") {
@@ -546,6 +603,8 @@ fn command_with_context_ext(
     explorer_fg: bool,
     browser_open: bool,
 ) -> Option<A> {
+    let text = normalize_hinglish_devanagari(text);
+    let text = text.as_ref();
     if crate::inference::looks_multi_step(text){return None;}
     let clean = crate::protocol::polite_request(text);
     let trimmed = clean.as_str();
@@ -555,6 +614,9 @@ fn command_with_context_ext(
         return Some(cmd);
     }
     if let Some(cmd) = zoom_command(request) {
+        return Some(cmd);
+    }
+    if let Some(cmd) = slow_scroll_command(request) {
         return Some(cmd);
     }
     if let Some(drag) = request.strip_prefix("drag ") {
@@ -911,7 +973,7 @@ impl QuickShotApp {
             return true;
         }
         if let Some(choice) = self.pending_dialog_choice(text) {
-            self.submit("Rust router".into(), choice, None, start);
+            self.submit("Rust router".into(), choice, None, start, Some(text.to_owned()));
             return true;
         }
         let lower = text.to_ascii_lowercase();
@@ -953,17 +1015,17 @@ impl QuickShotApp {
         });
         if let Some(price) = crate::protocol::price_request(text) {
             match price {
-                Ok(cmd) => self.submit("Rust router".into(), cmd, None, start),
+                Ok(cmd) => self.submit("Rust router".into(), cmd, None, start, Some(text.to_owned())),
                 Err(msg) => self.show_toast(msg),
             }
             return true;
         }
         if let Some(name) = crate::gemini_live::requested_profile(text) {
-            self.submit("Rust router".into(), A::SelectChromeProfile { name }, None, start);
+            self.submit("Rust router".into(), A::SelectChromeProfile { name }, None, start, Some(text.to_owned()));
             return true;
         }
         if let Some(cmd) = crate::protocol::desktop_request(text, fg.as_ref().map(|w|w.process.as_str())) {
-            self.submit("Rust router".into(),cmd,None,start);
+            self.submit("Rust router".into(),cmd,None,start, Some(text.to_owned()));
             return true;
         }
         let explorer_fg = fg.as_ref().is_some_and(crate::native::is_file_manager);
@@ -979,7 +1041,7 @@ impl QuickShotApp {
                 {
                     *window_id = Some(win.window_id.clone());
                 }
-                self.submit("Rust router".into(), cmd, None, start);
+                self.submit("Rust router".into(), cmd, None, start, Some(text.to_owned()));
                 return true;
             }
         }
@@ -987,7 +1049,7 @@ impl QuickShotApp {
             .as_ref()
             .and_then(|w| crate::brain::edits::clear_action(request, &w.process))
         {
-            self.submit("Rust router".into(), command, None, start);
+            self.submit("Rust router".into(), command, None, start, Some(text.to_owned()));
             return true;
         }
         if let Some(win) = fg
@@ -995,11 +1057,11 @@ impl QuickShotApp {
             .filter(|w| w.process.eq_ignore_ascii_case("excel.exe"))
         {
             if crate::brain::excel::focus_request(request) {
-                self.submit("Rust router".into(), A::FocusWindow{window_id:Some(win.window_id.clone()),title:None},None,start);
+                self.submit("Rust router".into(), A::FocusWindow{window_id:Some(win.window_id.clone()),title:None},None,start, Some(text.to_owned()));
                 return true;
             }
             if let Some(cmd)=crate::brain::excel::intent(text) {
-                self.submit("Rust router".into(),cmd,None,start);
+                self.submit("Rust router".into(),cmd,None,start, Some(text.to_owned()));
                 return true;
             }
         }
@@ -1008,7 +1070,7 @@ impl QuickShotApp {
                 let arrow = if request.ends_with("back") { "left" } else { "right" };
                 self.submit("Rust router".into(), A::Hotkey {
                     keys: vec!["alt".into(), arrow.into()], window_id: None,
-                }, None, start);
+                }, None, start, Some(text.to_owned()));
             } else {
                 self.show_toast("Focus a browser or File Explorer before navigating.");
             }
@@ -1048,7 +1110,7 @@ impl QuickShotApp {
                 };
                 self.submit("Rust router".into(), A::BatchActions { actions: vec![
                     A::FocusWindow { window_id: Some(win.window_id), title: None }, cmd,
-                ] }, None, start);
+                ] }, None, start, Some(text.to_owned()));
                 return true;
             }
             if matches!(cmd, A::BrowserSearch { .. })
@@ -1061,7 +1123,7 @@ impl QuickShotApp {
                 self.show_toast("Focus a browser or File Explorer, or specify 'search Google for ...'.");
                 return true;
             }
-            self.submit("Rust router".into(), cmd, None, start);
+            self.submit("Rust router".into(), cmd, None, start, Some(text.to_owned()));
         } else if ordinal_search_result(lower.trim().trim_end_matches(['.', '!', '?'])).is_some() {
             self.show_toast("No search browser available. Search again or specify the target.");
         } else if lower.starts_with("in ") && text.contains('|') {
@@ -1123,6 +1185,18 @@ fn no_tool_reviews_are_bounded() {
     ] {
         assert!(matches!(review_proposal(phrase, "chrome.exe"), Some(A::Zoom { direction, steps: Some(1), .. }) if direction == expected), "{phrase}");
         assert!(matches!(command(phrase), Some(A::Zoom { direction, steps: Some(1), .. }) if direction == expected), "{phrase}");
+    }
+    for (phrase, expected) in [
+        ("scroll slowly until I tell you to stop", -60),
+        ("scroll slowly until I stop", -60),
+        ("keep scrolling slowly", -60),
+        ("scroll down slowly until I stop", -60),
+        ("keep scrolling", -60),
+        ("keep scrolling down", -60),
+        ("keep scrolling up", 60),
+    ] {
+        assert!(matches!(review_proposal(phrase, "chrome.exe"), Some(A::Scroll { x: None, y: None, delta_y, window_id: None }) if delta_y == expected), "{phrase}");
+        assert!(matches!(command(phrase), Some(A::Scroll { x: None, y: None, delta_y, window_id: None }) if delta_y == expected), "{phrase}");
     }
     for s in ["don't remove it", "delete my file", "press delete", "open it", "open my file", "close it", "focus it", "search for it",
               "can you open spotify?", "don't click the first link", "can you click the first link?", "type secret", "click anywhere",
@@ -1295,6 +1369,22 @@ fn file_manager_requests_bypass_search_in_all_window_contexts() {
 
 #[test]
 fn normalized_and_contextual_commands() {
+    assert_eq!(
+        normalize_hinglish_devanagari("ओपन फाइल मैनेजर।").as_ref(),
+        "open file manager"
+    );
+    assert_eq!(
+        normalize_hinglish_devanagari("ओपन कैपकट।").as_ref(),
+        "open capcut"
+    );
+    assert_eq!(
+        normalize_hinglish_devanagari("गो टू डाउनलोड्स।").as_ref(),
+        "open downloads"
+    );
+    assert!(matches!(
+        command_with_context_ext("ओपन कैपकट।", false, false, false),
+        Some(A::OpenApp { ref app }) if app == "capcut"
+    ));
     assert_eq!(command("please close tab."), Some(A::CloseTab));
     for q in ["please search google for Rust Option::unwrap", "could you   search  chrome  for  Rust Option::unwrap please?"] {
         assert_eq!(command(q),Some(A::BrowserSearch{query:"Rust Option::unwrap".into()}));
@@ -1332,3 +1422,4 @@ fn normalized_and_contextual_commands() {
             result
         );
     }
+

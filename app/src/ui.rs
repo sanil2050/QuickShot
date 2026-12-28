@@ -226,6 +226,7 @@ impl QuickShotApp {
         }
         app.dispatch
             .set_cdp(app.config.cdp_enabled, app.config.cdp_port);
+        app.brain.set_gemini_fallback(&app.config.gemini_api_key);
 
         app.sync_overlay_rim();
         if let Some(message) = app.config.configuration_warning() {
@@ -263,6 +264,7 @@ impl QuickShotApp {
     }
 
     fn save_config(&mut self) {
+        self.brain.set_gemini_fallback(&self.config.gemini_api_key);
         if let Err(message) = self.config.save() {
             self.log("Settings", &message, ActivityKind::Error);
             self.show_toast(message);
@@ -430,7 +432,10 @@ impl QuickShotApp {
         self.brain.poll(ctx);
         self.poll_plan();
         crate::cdp::expire();
-        self.gemini.set_routes(self.config.cdp_enabled,self.config.planner_enabled&&self.brain.is_configured());
+        self.gemini.set_routes(
+            self.config.cdp_enabled,
+            self.config.planner_enabled && self.brain.is_planner_ready(),
+        );
         if let Some(note) = self.brain.take_advisory() {
             if self.session_state == SessionState::Live && self.gemini.is_connected() {
                 self.gemini.send_context_note(note);
@@ -513,7 +518,11 @@ impl QuickShotApp {
                     }
                 }
                 LiveUiEvent::PlanGoal{text,window,guard,at}=>{
-                    if !guard.stopped() && self.gemini.is_connected(){self.plan_goal(&text,window,guard,at);}
+                    if !guard.stopped() && self.gemini.is_connected()
+                        && !self.plan_goal(&text,window.clone(),guard.clone(),at)
+                    {
+                        self.plan_open_goal(&text,window,guard,at);
+                    }
                 }
                 LiveUiEvent::Discover(req) => self.discover_tools(req,ctx),
                 LiveUiEvent::ScreenInk(cmd,at)=>{
@@ -521,8 +530,8 @@ impl QuickShotApp {
                         self.enqueue_command("Live overlay".into(),cmd);
                     }
                 }
-                LiveUiEvent::DesktopReview{cmd,window,guard,at} => {
-                    self.review_desktop_request(cmd,window,guard,at);
+                LiveUiEvent::DesktopReview{cmd,window,guard,at,request} => {
+                    self.review_desktop_request(cmd,window,guard,at,request);
                 }
                 LiveUiEvent::ReviewRequest{text,window,guard,at} => {
                     if guard.stopped() || !self.gemini.is_connected() || at.elapsed()>Duration::from_secs(25)
@@ -530,7 +539,7 @@ impl QuickShotApp {
                     if crate::brain::edits::requests_current_focus(&text,&window.process) {
                         self.confirm_current_focus(window);
                     } else if let Some(cmd)=self.pending_dialog_choice(&text).or_else(||router::review_proposal(&text,&window.process)) {
-                        self.review_command(cmd,window,guard,at);
+                        self.review_command(cmd,window,guard,at,text);
                     } else if crate::brain::discovery::eligible(&text) {
                         self.discover_tools(crate::brain::discovery::Request{id:None,window,guard,at,goal:text},ctx);
                     }
@@ -581,6 +590,7 @@ impl QuickShotApp {
                     }
                 }
                 LiveUiEvent::ToolCommand {
+                    request,
                     id,
                     name,
                     cmd,
@@ -598,7 +608,7 @@ impl QuickShotApp {
                             t1_ws_send,
                             t2_gemini_call: Some(t2_gemini_call),
                         }),
-                        t0,
+                        t0, Some(request),
                     );
                 }
                 LiveUiEvent::LatencyReport(trace) => {
@@ -641,7 +651,7 @@ impl QuickShotApp {
                                     &req.window.process,
                                 )
                         }) {
-                            self.review_command(ActionCommand::ClickTarget{name},req.window,req.guard,req.at);
+                            self.review_command(ActionCommand::ClickTarget{name},req.window,req.guard,req.at,req.goal);
                         } else {
                             self.show_toast(finding.detail);
                         }
@@ -897,12 +907,17 @@ impl QuickShotApp {
                 .spacing([14.0, 10.0])
                 .show(ui, |ui| {
                     ui.label("Gemini API Key:");
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.config.gemini_api_key)
-                            .password(true)
-                            .desired_width(420.0)
-                            .hint_text("AIza…"),
-                    );
+                    if ui
+                        .add(
+                            egui::TextEdit::singleline(&mut self.config.gemini_api_key)
+                                .password(true)
+                                .desired_width(420.0)
+                                .hint_text("AIza…"),
+                        )
+                        .changed()
+                    {
+                        self.brain.set_gemini_fallback(&self.config.gemini_api_key);
+                    }
                     ui.end_row();
 
                     ui.label("Model:");
@@ -1020,7 +1035,10 @@ impl QuickShotApp {
                     }
                     (self.live_tx, self.live_rx) = UiSender::channel(ui.ctx());
                     self.gemini.set_push_to_talk(self.manual_voice);
-                    self.gemini.set_routes(self.config.cdp_enabled,self.config.planner_enabled&&self.brain.is_configured());
+                    self.gemini.set_routes(
+            self.config.cdp_enabled,
+            self.config.planner_enabled && self.brain.is_planner_ready(),
+        );
                     self.gemini.connect(
                         self.config.gemini_api_key.clone(),
                         self.config.gemini_model.clone(),

@@ -190,8 +190,8 @@ pub fn new_tab_in_window(
         None => active_browser_or_foreground()?,
     };
     let layout = a11y::scan_window_chrome(win.hwnd)?;
-    let before_tab = layout.active_tab.as_ref().map(|t| t.name.clone());
-    let before_title = win.title.clone();
+    if layout.profile_picker {return Err(PROFILE_REQUIRED.into())}
+    a11y::browser_page(win.hwnd,a11y::PageCheck::BeforeNewTab)?;
     let btn = layout
         .new_tab_button
         .ok_or("No New Tab button found in the active window")?;
@@ -199,19 +199,15 @@ pub fn new_tab_in_window(
     overlay.add_target_box(bx, by, bw, bh, None, Some("cyan"), Duration::from_millis(1200));
     glide_mouse_to(px, speed_mode, overlay, guard, sw, sh).map_err(|e| e.message)?;
     native::verify_window_foreground(&win)?;
+    a11y::browser_page(win.hwnd,a11y::PageCheck::SameActionTab)?;
     checked_click(&win,&btn,px,overlay,guard)?;
     let t4 = Instant::now();
     let mut verified = false;
     let mut fresh = win.clone();
     for _ in 0..8 {
         sleep_checked(Duration::from_millis(80), guard)?;
-        if let Some(id) = native::window_identity(windows::Win32::Foundation::HWND(win.hwnd as *mut _)) {
-            fresh = id;
-        }
-        let after_tab = a11y::scan_window_chrome(win.hwnd)
-            .ok()
-            .and_then(|l| l.active_tab.map(|t| t.name));
-        if fresh.title != before_title || (after_tab.is_some() && after_tab != before_tab) {
+        fresh = native::verify_window_id_foreground(&win.window_id)?;
+        if a11y::browser_page(win.hwnd,a11y::PageCheck::ConfirmNewTab).is_ok() {
             verified = true;
             break;
         }
@@ -445,6 +441,37 @@ fn wait_for_page(win: &WindowIdentity, guard: &InputGuard, check: impl Fn() -> a
 
 pub const PROFILE_REQUIRED: &str = "Choose a Chrome profile manually or type select Chrome profile NAME in QuickShot, then repeat your search";
 
+fn normalized_host(u: &url::Url) -> Option<String> {
+    let h = u.domain()?.to_ascii_lowercase();
+    Some(h.strip_prefix("www.").unwrap_or(&h).to_owned())
+}
+
+fn urls_match_host(expected: &url::Url, actual: &url::Url) -> Option<String> {
+    let exp = normalized_host(expected)?;
+    let act = normalized_host(actual)?;
+    (exp == act).then_some(exp)
+}
+
+fn is_new_tab_url(u: &url::Url, window_title: &str) -> bool {
+    if matches!(u.scheme(), "about" | "chrome" | "edge") {
+        return true;
+    }
+    let Some(host) = normalized_host(u) else {
+        return false;
+    };
+    let path = u.path().to_ascii_lowercase();
+    let is_known_ntp = host == "ntp.msn.com"
+        || host == "assets.msn.com"
+        || (host == "msn.com" && path.starts_with("/spartan/ntp"));
+    if is_known_ntp {
+        return true;
+    }
+    let title_low = window_title.trim().to_ascii_lowercase();
+    title_low.starts_with("new tab")
+        && matches!(host.as_str(), "msn.com" | "bing.com" | "google.com")
+        && matches!(path.as_str(), "/" | "/webhp" | "/spartan/ntp")
+}
+
 pub fn flipkart_query(raw:&str)->Option<String> {
     let url=url::Url::parse(raw).ok()?;
     if url.scheme()!="https" || url.domain()!=Some("www.flipkart.com") || url.port().is_some() || url.path()!="/search" {return None;}
@@ -458,6 +485,7 @@ pub fn navigate_animated(
     query: &str,
     is_url: bool,
     launch_search: bool,
+    new_tab_search: bool,
     speed_mode: SpeedMode,
     overlay: &OverlayHandle,
     guard: &InputGuard,
@@ -481,13 +509,22 @@ pub fn navigate_animated(
             native::verify_window_alive(w)?;
         }
     }
-    let win = ensure_browser_window(expected, guard)?;
+    let win = if new_tab_search {
+        let original=expected.filter(|w|native::is_browser_process(&w.process)).ok_or("No bound browser for new tab")?;
+        if guard.stopped(){return Err("Command cancelled".into())}
+        native::verify_window_foreground(original)?;
+        let (_,fresh,_,verified)=new_tab_in_window(Some(original),speed_mode,overlay,guard)?;
+        if !verified {return Err("Could not verify a newly selected tab. No search sent. Check the tab strip.".into())}
+        fresh
+    }else{ensure_browser_window(expected, guard)?};
     let mut site_route=None;
     // A locally parsed launch + web query is independent of the start
     // page's embedded news document. Never derive this intent from a site failure.
-    let web = !is_url && launch_search && !trimmed.to_ascii_lowercase().contains(" on ")
+    let web = new_tab_search || !is_url && launch_search && !trimmed.to_ascii_lowercase().contains(" on ")
         && !trimmed.to_ascii_lowercase().contains(" in ");
-    if web {
+    if new_tab_search {
+        a11y::browser_page(win.hwnd,a11y::PageCheck::SameActionTab)?;
+    } else if web {
         if guard.stopped() || !expected.is_some_and(|w|w.window_id==win.window_id && w.title==win.title){
             return Err("Browser changed before launch search".into())
         }
@@ -511,19 +548,21 @@ pub fn navigate_animated(
                 return Ok(("CDP verified same-tab search URL. Inspect results before describing them.".into(),native::verify_window_id_foreground(&win.window_id)?,submitted))
             }
         }
-        let u=a11y::read_site(win.hwnd,true)?;
-        if !matches!(u.scheme(),"about"|"chrome"|"edge"){
+        let u = a11y::read_site(win.hwnd, true)
+            .map_err(|e| format!("Site search stopped before input: {e}"))?;
+        if !is_new_tab_url(&u, &win.title) {
             let destination=match site::resolve(&u,trimmed){
                 Ok(dest) if !site::avoid(&u,"uia")=>dest,
-                Err(e) if !e.starts_with("No known")=>return Err(e),
+                Err(e) if !e.starts_with("No known")=>return Err(format!("Site search stopped before input: {e}")),
                 _=>{
-                    if site::avoid(&u,"field"){return Err("Repeated site field failures. Inspect visually or pair Site Access. No web search sent.".into())}
+                    if site::avoid(&u,"field"){return Err("Site search stopped before input: Repeated site field failures. Inspect visually or pair Site Access. No web search sent.".into())}
                     let result=site::field(&win,&u,trimmed,speed_mode,overlay,guard);
                     if !guard.stopped(){site::record(&u,"field",result.is_ok());}
                     return result;
                 }
             };
-            native::checked_url(destination.as_str())?;
+            native::checked_url(destination.as_str())
+                .map_err(|e| format!("Site search stopped before input: {e}"))?;
             site_route=Some((u,destination));
         }else{site_route=Some((u,url::Url::parse("about:blank").unwrap()));}
     }
@@ -546,7 +585,7 @@ pub fn navigate_animated(
         }
         sleep_checked(Duration::from_millis(90), guard)?;
     }
-    .ok_or("Could not locate browser address or search bar")?;
+    .ok_or("Site search stopped before input: Could not locate browser address or search bar")?;
 
     let flipkart = if is_url {flipkart_query(trimmed)} else {None};
     let listing=if is_url{crate::inference::listing_url(trimmed)}else{None};
@@ -603,6 +642,7 @@ pub fn navigate_animated(
         wait_for_page(&win, guard, || a11y::PageCheck::Query(trimmed.to_owned()))?;
     }
     native::verify_window_foreground(&win)?;
+    if new_tab_search {a11y::browser_page(win.hwnd,a11y::PageCheck::SameActionTab)?;}
     let fresh = native::window_identity(windows::Win32::Foundation::HWND(win.hwnd as *mut _))
         .ok_or("Browser closed during navigation")?;
     if listing.is_some(){return Ok(("Verified the listing URL, query and requested parameters in the same tab. Displayed prices and order still need checking.".into(),fresh,t4));}
@@ -610,6 +650,27 @@ pub fn navigate_animated(
         return Ok(("Verified Flipkart search URL and query in the same tab. Product visibility unverified.".into(),fresh,t4));
     }
     if is_url {
+        if let Ok(expected_url) = url::Url::parse(trimmed) {
+            if normalized_host(&expected_url).is_some() {
+                let verify_start = Instant::now();
+                while verify_start.elapsed() < Duration::from_millis(2200) {
+                    if guard.stopped() {
+                        return Err("Navigation cancelled".into());
+                    }
+                    native::verify_window_foreground(&win)?;
+                    if let Ok(actual) = a11y::read_site(win.hwnd, false) {
+                        if let Some(matched_host) = urls_match_host(&expected_url, &actual) {
+                            return Ok((
+                                format!("Verified {} in {}", matched_host, fresh.process),
+                                fresh,
+                                t4,
+                            ));
+                        }
+                    }
+                    sleep_checked(Duration::from_millis(120), guard)?;
+                }
+            }
+        }
         return Ok((format!("Submitted URL in {}. Page load unverified.", fresh.process), fresh, t4));
     }
     Ok((
@@ -1139,4 +1200,33 @@ fn search_result_selector_supports_ordinal_and_deep_links_and_blocks_ads() {
         mk(11, "Australia Guide", "https://siteb.example.net/australia", 260.0),
     ];
     assert!(select_search_result_candidate(&ambig, "Australia", None).is_err());
+}
+
+#[test]
+fn new_tab_detection_and_host_match() {
+    let parse = |s: &str| url::Url::parse(s).unwrap();
+    assert!(is_new_tab_url(&parse("about:blank"), ""));
+    assert!(is_new_tab_url(&parse("edge://newtab/"), "New tab - Microsoft Edge"));
+    assert!(is_new_tab_url(&parse("chrome://newtab/"), "New Tab - Google Chrome"));
+    assert!(is_new_tab_url(&parse("https://ntp.msn.com/edge/ntp"), "Microsoft Edge"));
+    assert!(is_new_tab_url(&parse("https://assets.msn.com/service/news"), "Other"));
+    assert!(is_new_tab_url(&parse("https://www.msn.com/spartan/ntp"), "Other"));
+    assert!(is_new_tab_url(&parse("https://www.google.com/webhp"), "New Tab - Google Chrome"));
+    assert!(is_new_tab_url(&parse("https://www.bing.com/"), "New tab - Microsoft Edge"));
+    assert!(!is_new_tab_url(&parse("https://www.google.com/search?q=rust"), "New Tab"));
+    assert!(!is_new_tab_url(&parse("https://www.reddit.com/"), "New Tab"));
+    assert!(!is_new_tab_url(&parse("https://www.bing.com/"), "Bing - Search"));
+
+    assert_eq!(
+        urls_match_host(&parse("https://www.reddit.com/r/rust"), &parse("https://reddit.com/")),
+        Some("reddit.com".to_owned())
+    );
+    assert_eq!(
+        urls_match_host(&parse("https://intel.com/gaming"), &parse("https://www.intel.com/content")),
+        Some("intel.com".to_owned())
+    );
+    assert_eq!(
+        urls_match_host(&parse("https://example.com/"), &parse("https://other.com/")),
+        None
+    );
 }

@@ -642,6 +642,7 @@ const INSPECT_DOM_JS: &str = r#"(() => {
    const hit=document.elementFromPoint(x,y),st=getComputedStyle(el);
    if(!el.isConnected||!hit||!el.contains(hit)||st.visibility!=='visible'||Number(st.opacity)===0||r.width<2||r.height<2)return null;
    return {tag,role,type,ac,name,label,disabled,readonly,privateField,x:r.left,y:r.top,w:r.width,h:r.height,
+     controls:attr('aria-controls'),popover:attr('popovertarget'),commandFor:attr('commandfor'),
      href:el.href||'',form:el.form?.action||'',checked:el.checked,ariaChecked:attr('aria-checked'),current:attr('aria-current'),pressed:attr('aria-pressed'),expanded:attr('aria-expanded'),selected:attr('aria-selected')};
  };
  const selected=document.querySelectorAll('a[href],button,input,textarea,select,[role=button],[role=link],[role=textbox],[role=checkbox],[role=radio],[role=combobox],[role=tab],[contenteditable=true]');
@@ -663,6 +664,7 @@ const ACTION_JS: &str = r#"(p=>{
  const {el,d}=ref, live=s.describe(el);
  const same=(a,b)=>!!a&&!!b&&a.tag===b.tag&&a.role===b.role&&a.type===b.type&&
     a.name===b.name&&a.label===b.label&&a.form===b.form&&
+    a.controls===b.controls&&a.popover===b.popover&&a.commandFor===b.commandFor&&
     a.href===b.href&&a.ac===b.ac&&a.readonly===b.readonly&&
     !a.privateField&&!a.disabled&&
     Math.abs((a.x||0)-(b.x||0))<=6&&Math.abs((a.y||0)-(b.y||0))<=6&&
@@ -670,6 +672,30 @@ const ACTION_JS: &str = r#"(p=>{
  const unsafeForm=()=>!el.form || el.form!==ref.form || typeof el.form.requestSubmit!=='function' ||
     !el.form.elements || Array.from(el.form.elements).some(c=>/password|passcode|cc-|one.time|otp|card.?number|cvv|cvc|credit.card|payment|secret|token|iban/i.test(
       ['type','autocomplete','name','id','aria-label','placeholder'].map(k=>c.getAttribute(k)||'').join(' ')));
+ // A plain SPA button can open a panel without toggling aria-pressed.
+ // Only observe an explicit, unique relationship in this isolated document.
+ const panel=()=>{
+    const ids=new Set([d.controls,d.popover,d.commandFor].filter(Boolean));
+    if(ids.size!==1)return null;
+    const [id]=ids;
+    if(!/^[A-Za-z_][\w:.-]{0,127}$/.test(id))return null;
+    const matches=document.querySelectorAll('[id="'+id+'"]');
+    if(matches.length>1)return null;
+    const node=matches[0];
+    if(!node)return {node:null,visible:false};
+    if(node===el||node.contains(el)||!node.isConnected||node.ownerDocument!==document)return null;
+    const r=node.getBoundingClientRect(), style=getComputedStyle(node);
+    const visible=!node.hidden&&node.getAttribute('aria-hidden')!=='true'&&r.width>=2&&r.height>=2&&
+        style.visibility==='visible'&&style.display!=='none'&&Number(style.opacity)>0&&
+        (!node.checkVisibility||node.checkVisibility({opacityProperty:true,visibilityProperty:true}));
+    return {node,visible};
+ };
+ if(p.phase==='after'&&p.kind==='click'&&ref.panel&&el.isConnected&&
+    (el.getAttribute('aria-controls')||'')===d.controls&&(el.getAttribute('popovertarget')||'')===d.popover&&
+    (el.getAttribute('commandfor')||'')===d.commandFor){
+    const now=panel();
+    if(now?.node&&(!ref.panel.node||ref.panel.node===now.node)&&ref.panel.visible!==now.visible)return true;
+ }
  if(!live||live.privateField||live.disabled)return false;
  if(p.phase==='after'){
     if(p.kind==='click')return ['checked','pressed','expanded','selected','ariaChecked','current'].some(k=>d[k]!==live[k] && live[k]!=='' && live[k]!==undefined);
@@ -682,6 +708,7 @@ const ACTION_JS: &str = r#"(p=>{
     if(p.phase==='href')return d.tag==='a'&&d.href!==s.url&&d.href.startsWith('https://')?d.href:false;
     if(p.phase==='act'){
        if(['checked','pressed','expanded','selected','ariaChecked','current'].some(k=>d[k]!==live[k]))return false;
+       ref.panel=panel();
        el.click();
     }
     return true;
@@ -1049,14 +1076,24 @@ pub fn act(
     if guard.stopped() {
         return Err("Cancelled".into());
     }
-    let verified = check().is_ok()
-        && evaluate(
-            &mut live.socket,
-            Some(live.context),
-            &expression("after"),
-            6,
-        )
-        .is_ok_and(|v| v == true);
+    // Poll only the postcondition. Never replay the click, including on timeout.
+    let mut verified = false;
+    for id in [6, 8] {
+        if id == 8 {
+            if kind != "click" || href.is_some() { break; }
+            std::thread::sleep(Duration::from_millis(110));
+        }
+        if check().is_err() { break; }
+        match evaluate(&mut live.socket, Some(live.context), &expression("after"), id) {
+            Ok(Value::Bool(true)) => {
+                verified = check().is_ok();
+                break;
+            }
+            Ok(Value::Bool(false)) => continue,
+            _ => break,
+        }
+    }
+    if guard.stopped() { return Err("Cancelled".into()); }
     if !verified{
         if let Some(expected)=href{
             for (i,delay) in [0,140,310,550].into_iter().enumerate(){

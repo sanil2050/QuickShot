@@ -71,6 +71,13 @@ impl ExecResult {
         }
     }
 
+    // Partial SendInput batches must never be considered safe to replay.
+    fn after_input(mut self, accepted: Option<Instant>, attempted: bool) -> Self {
+        self.was_os_input |= attempted || accepted.is_some();
+        self.t4_os_accepted = self.t4_os_accepted.or(accepted);
+        self
+    }
+
     fn cancelled() -> Self {
         Self {
             message: "Input cancelled by session stop".into(),
@@ -84,6 +91,16 @@ impl ExecResult {
     }
 }
 
+#[test]
+fn partial_input_never_looks_like_a_preflight_refusal() {
+    let at = Instant::now();
+    let r = ExecResult::failed("interrupted").after_input(Some(at), false);
+    assert!(r.was_os_input && r.interrupted && r.t5_verified.is_none());
+    assert_eq!(r.t4_os_accepted,Some(at));
+    assert!(ExecResult::failed("rejected").after_input(None,true).was_os_input);
+    assert!(!ExecResult::failed("blocked").after_input(None,false).was_os_input);
+}
+
 /// Executes an already safety-approved command. Never blocks the UI thread if called from a worker.
 #[allow(clippy::too_many_arguments)]
 pub fn execute_command(
@@ -93,17 +110,18 @@ pub fn execute_command(
     overlay: &OverlayHandle,
     guard: &InputGuard,
     expected_window: Option<&WindowIdentity>,
-    _check_point: bool,
+    notice_owner: Option<&WindowIdentity>,
     target: Option<&crate::protocol::UiElement>,
     editable_focus: Option<&FocusedEditable>,
     approved_cross_window_dest: Option<isize>,
     allow_continue_paint: bool,
     launch_search: bool,
+    new_tab_search: bool,
     cdp_port: Option<u16>,
 ) -> ExecResult {
     let wrong_window = || {
         expected_window
-            .is_none_or(|w| crate::native::verify_window_foreground(w).is_err())
+            .is_none_or(|w| crate::native::verify_window_or_owned_foreground(w).is_err())
     };
     let expected_hwnd = expected_window.map(|w| w.hwnd).unwrap_or(0);
     if guard.stopped() && !cmd.is_guide_only() {
@@ -364,6 +382,13 @@ pub fn execute_command(
             }
             match cmd {
                 ActionCommand::Click { .. } => {
+                    if let Some(owner) = notice_owner {
+                        if !expected_window.zip(target).is_some_and(|(dialog,button)|
+                            crate::a11y::modal::still_active(owner,dialog)
+                            && crate::a11y::modal::verified_notice(dialog,&button.name)) {
+                            return ExecResult::failed("Dialog changed before confirmation");
+                        }
+                    }
                     let release = match checked_down(expected_hwnd, px, guard, MOUSEEVENTF_LEFTDOWN) {
                         Ok(release) => release,
                         Err(e) => return ExecResult::failed(e),
@@ -449,7 +474,6 @@ pub fn execute_command(
             if let Err(reason) = crate::a11y::validate_point(expected_hwnd, px.0, px.1) {
                 return ExecResult::failed(reason);
             }
-            let before_crop = crate::capture::capture_region_bgra(px.0, px.1, 48).ok();
             overlay.add_target_box(
                 (px.0 - 24) as f32,
                 (px.1 - 24) as f32,
@@ -480,6 +504,23 @@ pub fn execute_command(
             if wrong_window() {
                 return changed();
             }
+            let Some(win)=expected_window else {return changed()};
+            let is_browser = crate::native::is_browser_process(&win.process);
+            if !crate::native::verify_window_id_foreground(&win.window_id)
+                .is_ok_and(|v| !is_browser || v.title == win.title)
+                || crate::a11y::validate_point(expected_hwnd, px.0, px.1).is_err()
+                || guard.stopped()
+            {
+                return changed();
+            }
+            thread::sleep(Duration::from_millis(35));
+            if guard.stopped() {
+                return ExecResult::cancelled();
+            }
+            if wrong_window() {
+                return changed();
+            }
+            let before_crop = crate::capture::capture_region_bgra(px.0, px.1, 48).ok();
             let release = match checked_down(expected_hwnd, px, guard, MOUSEEVENTF_LEFTDOWN) {
                 Ok(release) => release,
                 Err(e) => return ExecResult::failed(e),
@@ -562,21 +603,38 @@ pub fn execute_command(
                 return rejected();
             }
             let (step_delta, notches) = scroll_wheel_notches(*delta_y);
+            let mut t4 = None;
             for n in 0..notches {
                 if guard.stopped() {
-                    return ExecResult::cancelled();
+                    return ExecResult::cancelled().after_input(t4,false);
                 }
                 if wrong_window() {
-                    return changed();
+                    return changed().after_input(t4,false);
                 }
                 if !send_mouse_wheel(step_delta) {
-                    return rejected();
+                    return rejected().after_input(t4,true);
                 }
+                t4.get_or_insert_with(Instant::now);
                 if n + 1 < notches {
-                    thread::sleep(Duration::from_millis(18));
+                    let delay_ms = scroll_step_delay_ms(*delta_y);
+                    if delta_y.saturating_abs() >= 30 {
+                        let mut waited = 0u64;
+                        while waited < delay_ms {
+                            let slice = (delay_ms - waited).min(30);
+                            thread::sleep(Duration::from_millis(slice));
+                            waited += slice;
+                            if guard.stopped() {
+                                return ExecResult::cancelled().after_input(t4, false);
+                            }
+                            if wrong_window() {
+                                return changed().after_input(t4, false);
+                            }
+                        }
+                    } else {
+                        thread::sleep(Duration::from_millis(delay_ms));
+                    }
                 }
             }
-            let now = Instant::now();
             overlay.add_ripple(px, (56, 189, 248));
             ExecResult {
                 message: format!(
@@ -590,7 +648,7 @@ pub fn execute_command(
                 was_os_input: true,
                 interrupted: false,
                 lookup_miss: false,
-                t4_os_accepted: Some(now),
+                t4_os_accepted: t4,
                 t5_verified: None,
                 new_window: None,
             }
@@ -619,12 +677,7 @@ pub fn execute_command(
                     t4_os_accepted: None, t5_verified: Some(now), new_window: None,
                 };
             }
-            let is_custom_surface = focus_target.role == "CustomSurface";
-            let candidate = if is_custom_surface {
-                None
-            } else {
-                crate::a11y::text_edit::begin(focus_target, text, press_enter.unwrap_or(false))
-            };
+            let candidate=crate::a11y::text_edit::begin(focus_target,text,press_enter.unwrap_or(false));
             struct TypingStyleGuard<'a>(&'a OverlayHandle);
             impl Drop for TypingStyleGuard<'_> {
                 fn drop(&mut self) {
@@ -655,10 +708,10 @@ pub fn execute_command(
             let mut t4 = None;
             while chars.peek().is_some() {
                 if guard.stopped() {
-                    return ExecResult::cancelled();
+                    return ExecResult::cancelled().after_input(t4,false);
                 }
                 if wrong_window() {
-                    return changed();
+                    return changed().after_input(t4,false);
                 }
                 if let Err(reason) = crate::a11y::verify_editable_still_focused(focus_target) {
                     let mut failure = ExecResult::failed(reason);
@@ -672,9 +725,9 @@ pub fn execute_command(
                         events.extend(unicode_pair(unit));
                     }
                 }
-                if guard.stopped() || wrong_window() {return changed();}
+                if guard.stopped() || wrong_window() {return changed().after_input(t4,false);}
                 if !send_text_events(&events) {
-                    return rejected();
+                    return rejected().after_input(t4,true);
                 }
                 if t4.is_none() {
                     t4 = Some(Instant::now());
@@ -685,10 +738,10 @@ pub fn execute_command(
             }
             if press_enter.unwrap_or(false) {
                 if guard.stopped() {
-                    return ExecResult::cancelled();
+                    return ExecResult::cancelled().after_input(t4,false);
                 }
                 if wrong_window() {
-                    return changed();
+                    return changed().after_input(t4,false);
                 }
                 if let Err(reason) = crate::a11y::verify_editable_still_focused(focus_target) {
                     let mut failure = ExecResult::failed(reason);
@@ -696,19 +749,21 @@ pub fn execute_command(
                     failure.was_os_input = t4.is_some();
                     return failure;
                 }
-                if guard.stopped() || wrong_window() {return changed();}
+                if guard.stopped() || wrong_window() {return changed().after_input(t4,false);}
                 if !send_vk(VK_RETURN, false) {
-                    return rejected();
+                    return rejected().after_input(t4,true);
                 }
+                t4.get_or_insert_with(Instant::now);
                 thread::sleep(Duration::from_millis(12));
                 if !send_vk(VK_RETURN, true) {
-                    return rejected();
+                    let _ = send_vk(VK_RETURN, true);
+                    return rejected().after_input(t4,true);
                 }
             }
             let verified=candidate.is_some_and(|id| crate::a11y::text_edit::record(id,focus_target,text,guard));
             let now = Instant::now();
             ExecResult {
-                message: if verified {format!("Verified {} characters in the previously empty field", char_count)}
+                message: if verified {format!("Verified insertion of {} characters in the focused field", char_count)}
                     else {format!("Sent {} characters. Destination value unverified.", char_count)},
                 was_os_input: true,
                 interrupted: false,
@@ -896,22 +951,23 @@ pub fn execute_command(
             let mut t4 = None;
             for i in 0..count {
                 if guard.stopped() {
-                    return ExecResult::cancelled();
+                    return ExecResult::cancelled().after_input(t4,false);
                 }
                 if wrong_window() {
-                    return changed();
+                    return changed().after_input(t4,false);
                 }
                 if !send_vk(VK_CONTROL, false) {
-                    return rejected();
+                    return rejected().after_input(t4,true);
                 }
+                t4.get_or_insert_with(Instant::now);
                 thread::sleep(Duration::from_millis(12));
                 if guard.stopped() || wrong_window() {
                     let _ = send_vk(VK_CONTROL, true);
-                    return if guard.stopped() {
+                    return (if guard.stopped() {
                         ExecResult::cancelled()
                     } else {
                         changed()
-                    };
+                    }).after_input(t4,true);
                 }
                 let ok_down = send_vk(key_vk, false);
                 thread::sleep(Duration::from_millis(15));
@@ -919,10 +975,7 @@ pub fn execute_command(
                 thread::sleep(Duration::from_millis(12));
                 let ok_ctrl = send_vk(VK_CONTROL, true);
                 if !ok_down || !ok_up || !ok_ctrl {
-                    return rejected();
-                }
-                if t4.is_none() {
-                    t4 = Some(Instant::now());
+                    return rejected().after_input(t4,true);
                 }
                 if i + 1 < count {
                     thread::sleep(Duration::from_millis(45));
@@ -1083,7 +1136,7 @@ pub fn execute_command(
                         .map(|(m, w, t)| (m, Some(w), t))
                 }
                 ActionCommand::OpenUrl { url } => {
-                    crate::browser_nav::navigate_animated(expected_window, url, true, false, speed_mode, overlay, guard, cdp_port)
+                    crate::browser_nav::navigate_animated(expected_window, url, true, false, false, speed_mode, overlay, guard, cdp_port)
                         .map(|(m, w, t)| (m, Some(w), t))
                 }
                 ActionCommand::NewTab => {
@@ -1142,7 +1195,7 @@ pub fn execute_command(
                     }
                 }
                 ActionCommand::BrowserSearch { query } => {
-                    crate::browser_nav::navigate_animated(expected_window, query, false, launch_search, speed_mode, overlay, guard, cdp_port)
+                    crate::browser_nav::navigate_animated(expected_window, query, false, launch_search, new_tab_search, speed_mode, overlay, guard, cdp_port)
                         .map(|(m, w, t)| (m, Some(w), t))
                 }
                 _ => unreachable!(),
@@ -1162,21 +1215,28 @@ pub fn execute_command(
                         message=if evidence {format!("Search URL confirmed at +{url_ms} ms, visible result link at +{} ms. Inspect before describing results.",t4.elapsed().as_millis())}
                         else{format!("Search URL confirmed at +{url_ms} ms. Results not confirmed. Inspect before retrying.")};
                     }
+                    if new_tab_search && matches!(cmd,ActionCommand::BrowserSearch{..}) {
+                        message=format!("New tab verified. {message}");
+                    }
+                    let verified_open_url =
+                        matches!(cmd, ActionCommand::OpenUrl { .. }) && message.starts_with("Verified ");
                     ExecResult {
                     message,
                     was_os_input: true,
                     interrupted: false,
                     lookup_miss: false,
                     t4_os_accepted: Some(t4),
-                    t5_verified: (evidence && (matches!(cmd,ActionCommand::OpenUrl{url} if crate::browser_nav::flipkart_query(url).is_some() || crate::inference::listing_url(url).is_some()) || matches!(cmd,ActionCommand::SearchWindows{..}|ActionCommand::BlenderGeneral|ActionCommand::DismissWindowsSearch|ActionCommand::DrawPicture{..}|ActionCommand::EditPicture{..}|ActionCommand::OpenApp{..}|ActionCommand::OpenFolder{..}|
+                    t5_verified: ((evidence && (matches!(cmd,ActionCommand::OpenUrl{url} if crate::browser_nav::flipkart_query(url).is_some() || crate::inference::listing_url(url).is_some()) || matches!(cmd,ActionCommand::SearchWindows{..}|ActionCommand::BlenderGeneral|ActionCommand::DismissWindowsSearch|ActionCommand::DrawPicture{..}|ActionCommand::EditPicture{..}|ActionCommand::OpenApp{..}|ActionCommand::OpenFolder{..}|
                         ActionCommand::FocusWindow{..}|ActionCommand::CloseWindow{..}|
-                        ActionCommand::BrowserSearch{..}|ActionCommand::OpenSearchResult{..}))).then(Instant::now),
+                        ActionCommand::BrowserSearch{..}|ActionCommand::OpenSearchResult{..})))
+                        || verified_open_url).then(Instant::now),
                     new_window: new_win,
                 }},
                 Err(reason) => ExecResult::failed(reason),
             }
         }
-        ActionCommand::BatchActions { .. }
+        ActionCommand::NewTabSearch { .. }
+        | ActionCommand::BatchActions { .. }
         | ActionCommand::ClickTarget { .. }
         | ActionCommand::RightClickTarget { .. }
         | ActionCommand::DoubleClickTarget { .. } => {
@@ -1600,6 +1660,14 @@ fn clipboard_hotkey_verb(keys: &[String]) -> Option<&'static str> {
     None
 }
 
+fn scroll_step_delay_ms(delta_y: i32) -> u64 {
+    if delta_y.saturating_abs() >= 30 {
+        240
+    } else {
+        18
+    }
+}
+
 fn scroll_wheel_notches(delta_y: i32) -> (i32, usize) {
     if delta_y == 0 {
         return (-120, 1);
@@ -1777,6 +1845,12 @@ mod tests {
         assert_eq!(scroll_wheel_notches(3), (120, 3));
         assert_eq!(scroll_wheel_notches(-600), (-120, 5));
         assert_eq!(scroll_wheel_notches(0), (-120, 1));
+        assert_eq!(scroll_step_delay_ms(-5), 18);
+        assert_eq!(scroll_step_delay_ms(29), 18);
+        assert_eq!(scroll_step_delay_ms(30), 240);
+        assert_eq!(scroll_step_delay_ms(-60), 240);
+        assert_eq!(scroll_step_delay_ms(-600), 240);
+        assert_eq!(scroll_step_delay_ms(i32::MIN), 240);
         assert_eq!(clipboard_hotkey_verb(&["ctrl".into(), "c".into()]), Some("Copied"));
         assert_eq!(clipboard_hotkey_verb(&["Control".into(), "X".into()]), Some("Cut"));
         assert_eq!(clipboard_hotkey_verb(&["ctrl".into(), "a".into()]), None);

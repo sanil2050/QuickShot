@@ -5,16 +5,27 @@ fn choose<'a>(
     items: &'a [UiElement],
     name: &str,
     locate: bool,
+    is_leaf: bool,
 ) -> Result<Option<&'a UiElement>, String> {
     let mut exact = items.iter().filter(|e| {
         e.name.trim().eq_ignore_ascii_case(name)
-            && (locate || matches!(e.role.as_str(), "MenuItem" | "TabItem" | "ComboBox"))
+            && (locate
+                || matches!(e.role.as_str(), "MenuItem" | "TabItem" | "ComboBox")
+                || (is_leaf && matches!(e.role.as_str(), "Button" | "SplitButton")))
     });
     let one = exact.next();
     if exact.next().is_some() {
         return Err("Navigation paused: multiple matching controls".into());
     }
     Ok(one)
+}
+
+fn verify_nav_window(bound: &WindowIdentity) -> Result<WindowIdentity, String> {
+    let live = native::verify_window_id_foreground(&bound.window_id)?;
+    if crate::safety::targets::visual(&live.process, &live.title, "") {
+        return Err("Window switched to a sensitive context during navigation".into());
+    }
+    Ok(live)
 }
 fn parent<'a>(
     app: &str,
@@ -63,9 +74,8 @@ impl Worker {
         let mut previous = None;
         while let Some(name) = goal.path.get(idx) {
             self.check()?;
-            if native::verify_window_id_foreground(&bound.window_id)?.title != bound.title {
-                return Err("Window changed during navigation".into());
-            }
+            let is_leaf = idx + 1 == goal.path.len();
+            let _ = verify_nav_window(&bound)?;
             if visited.len() >= 5 || Instant::now() >= until {
                 return Err("Navigation paused: step limit".into());
             }
@@ -80,21 +90,19 @@ impl Worker {
                 if let Ok(Ok((title, list))) =
                     request.recv_timeout(Duration::from_millis(if pass == 0 { 780 } else { 950 }))
                 {
-                    if title != bound.title {
-                        return Err("Window changed during navigation".into());
+                    if crate::safety::targets::visual(&bound.process, &title, "") {
+                        return Err("Window switched to a sensitive context during navigation".into());
                     }
                     items = list;
                 }
                 self.check()?;
-                if choose(&items, name, goal.locate)?.is_some() || crate::agent::sparse(&items) {
+                if choose(&items, name, goal.locate, is_leaf)?.is_some() || crate::agent::sparse(&items) {
                     break;
                 }
             }
-            if native::verify_window_id_foreground(&bound.window_id)?.title != bound.title {
-                return Err("Window changed during navigation".into());
-            }
+            let live_win = verify_nav_window(&bound)?;
             crate::brain::routes::observe(&w.process, "scan", "", !crate::agent::sparse(&items));
-            let exact = choose(&items, name, goal.locate)?;
+            let exact = choose(&items, name, goal.locate, is_leaf)?;
             if goal.locate {
                 let result = if let Some(e) = exact {
                     let (x, y) = e.center();
@@ -103,7 +111,7 @@ impl Worker {
                     a11y::validate_point(w.hwnd, px, py)?;
                     format!("Visible {} {} at ({px},{py})", e.role, e.name)
                 } else {
-                    let (x, y) = native::blender::toolbar_target(&w, &self.guard, name)?;
+                    let (x, y) = native::blender::toolbar_target(&live_win, &self.guard, name)?;
                     let (sw, sh) = self.capture.screen_size();
                     let (px, py) = norm_to_screen(x, y, sw, sh);
                     format!("OCR found the label {name} at ({px},{py}). Function unverified.")
@@ -128,19 +136,20 @@ impl Worker {
             let cmd = A::ClickTarget {
                 name: e.name.clone(),
             };
-            if assess_risk(&cmd, &w.title, Some(e)).level == RiskLevel::HighRisk
-                || is_sensitive_visual_target(&w.process, &w.title, &e.name)
+            if assess_risk(&cmd, &live_win.title, Some(e)).level == RiskLevel::HighRisk
+                || is_sensitive_visual_target(&w.process, &live_win.title, &e.name)
             {
                 return Err("Navigation paused: sensitive action needs separate review".into());
             }
             a11y::navigation::navigate_control(
-                &w,
+                &live_win,
                 e,
                 &self.guard,
                 &mut self.did_input,
                 &mut trace.t4_os_accepted,
                 until,
                 previous.as_ref(),
+                exact.is_some() && is_leaf,
             )?;
             self.check()?;
             previous = Some(e.clone());
@@ -154,9 +163,7 @@ impl Worker {
             }
         }
         self.check()?;
-        if native::verify_window_id_foreground(&bound.window_id)?.title != bound.title {
-            return Err("Window changed during navigation".into());
-        }
+        let _ = verify_nav_window(&bound)?;
         trace.t5_verified = Some(Instant::now());
         Ok(format!(
             "Verified menu or tab state · {}",
@@ -181,11 +188,19 @@ mod tests {
     #[test]
     fn ambiguity_and_leaf() {
         let mut items = vec![item("Button", "Zoom")];
-        assert!(choose(&items, "zoom", false).unwrap().is_none());
+        // Non-leaf step rejects Button/SplitButton
+        assert!(choose(&items, "zoom", false, false).unwrap().is_none());
+        // Leaf step accepts unique Button or SplitButton
+        assert!(choose(&items, "zoom", false, true).unwrap().is_some());
+        let split = vec![item("SplitButton", "Export")];
+        assert!(choose(&split, "export", false, false).unwrap().is_none());
+        assert!(choose(&split, "export", false, true).unwrap().is_some());
+        // MenuItem matches non-leaf and leaf; duplicates rejected
         items.push(item("MenuItem", "Zoom"));
-        assert!(choose(&items, "zoom", false).unwrap().is_some());
+        assert!(choose(&items, "zoom", false, false).unwrap().is_some());
+        assert!(choose(&items, "zoom", false, true).is_err());
         items.push(item("MenuItem", "Zoom"));
-        assert!(choose(&items, "zoom", false).is_err());
+        assert!(choose(&items, "zoom", false, false).is_err());
     }
 }
 

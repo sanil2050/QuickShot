@@ -7,11 +7,13 @@ use super::{
 use crate::{native, protocol::norm_to_screen};
 use std::time::Duration;
 use windows::Win32::{
-    Foundation::{HWND, POINT},
+    Foundation::{HWND, LPARAM, POINT, WPARAM},
     UI::{
         Input::KeyboardAndMouse::IsWindowEnabled,
         WindowsAndMessaging::{
-            GetAncestor, GetWindow, GetWindowThreadProcessId, WindowFromPoint, GA_ROOT, GW_OWNER,
+            GetAncestor, GetWindow, GetWindowLongW, GetWindowThreadProcessId, IsWindowVisible,
+            SendMessageTimeoutW, WindowFromPoint, GA_ROOT, GWL_STYLE, GW_CHILD, GW_HWNDNEXT,
+            GW_OWNER, SMTO_ABORTIFHUNG, WM_GETTEXT,
         },
     },
 };
@@ -105,13 +107,143 @@ pub fn named_button(el: &UiElement) -> bool {
 }
 
 fn normalized_button(name: &str) -> String {
-    name.trim().replace('’', "'").replace('&', "").to_lowercase()
+    name.trim()
+        .replace('’', "'")
+        .replace('&', "")
+        .to_lowercase()
+}
+
+// No inference from an OK label alone. Only an exact, bounded informational
+// message can be dismissed without an explicit choice. All other content is
+// treated as untrusted, including a generic confirmation or instructions.
+fn known_notice(title: &str, text: &str, action: &str) -> bool {
+    if !matches!(
+        title.trim().to_ascii_lowercase().as_str(),
+        "notice"
+            | "information"
+            | "success"
+            | "completed"
+            | "complete"
+            | "view settings"
+            | "reminder"
+    ) {
+        return false;
+    }
+    let body = text.trim().to_ascii_lowercase();
+    match normalized_button(action).as_str() {
+        "ok" | "dismiss" | "got it" => matches!(
+            body.as_str(),
+            "operation completed successfully."
+                | "operation complete."
+                | "task completed successfully."
+                | "settings applied successfully."
+                | "changes applied successfully."
+                | "settings updated."
+                | "update complete."
+                | "copied to clipboard."
+                | "search complete."
+                | "no results found."
+        ),
+        "apply" => matches!(
+            body.as_str(),
+            "apply view settings?" | "apply the new zoom level?"
+        ),
+        "later" => matches!(body.as_str(), "show tips later?" | "take the tour later?"),
+        _ => false,
+    }
+}
+
+// Reading a classic dialog's direct controls avoids exposing arbitrary body
+// text outside this module. A stalled or incomplete response denies automation.
+fn child_text(hwnd: HWND) -> Option<String> {
+    let mut buf = [0u16; 128];
+    let mut n = 0usize;
+    let ok = unsafe {
+        SendMessageTimeoutW(
+            hwnd,
+            WM_GETTEXT,
+            WPARAM(buf.len()),
+            LPARAM(buf.as_mut_ptr() as isize),
+            SMTO_ABORTIFHUNG,
+            45,
+            Some(&mut n),
+        )
+    };
+    if ok.0 == 0 || n == 0 || n >= buf.len() - 1 {
+        return None;
+    }
+    String::from_utf16(&buf[..n]).ok()
+}
+
+// Require exactly one standard push button and one static body. Hidden form
+// entries, owner-drawn controls, nested content, extra choices or a changed
+// window all fall back to review. Only read text on a verified Static/Button.
+pub(crate) fn verified_notice(window: &WindowIdentity, action: &str) -> bool {
+    let root = HWND(window.hwnd as _);
+    if window_class_name(root) != "#32770" || foreground_hwnd() != window.hwnd {
+        return false;
+    }
+    let mut child = unsafe { GetWindow(root, GW_CHILD) }.ok();
+    let mut body = None;
+    let mut label = None;
+    let mut icon = false;
+    for _ in 0..3 {
+        let Some(h) = child else { break };
+        let mut pid = 0;
+        unsafe {
+            GetWindowThreadProcessId(h, Some(&mut pid));
+        }
+        if pid != window.pid
+            || !unsafe { IsWindowVisible(h).as_bool() }
+            || unsafe { GetWindow(h, GW_CHILD) }.is_ok()
+        {
+            return false;
+        }
+        let style = unsafe { GetWindowLongW(h, GWL_STYLE) };
+        match window_class_name(h).to_ascii_lowercase().as_str() {
+            // BS_PUSHBUTTON and BS_DEFPUSHBUTTON only.
+            "button"
+                if label.is_none()
+                    && (style & 0xf) <= 1
+                    && unsafe { IsWindowEnabled(h).as_bool() } =>
+            {
+                let Some(text) = child_text(h) else {
+                    return false;
+                };
+                label = Some(text);
+            }
+            // Standard message boxes can include an SS_ICON child.
+            "static" if !icon && style & 0x1f == 3 => icon = true,
+            "static" if body.is_none() && style & 0x1f <= 2 => {
+                let Some(text) = child_text(h) else {
+                    return false;
+                };
+                body = Some(text);
+            }
+            _ => return false,
+        }
+        child = unsafe { GetWindow(h, GW_HWNDNEXT) }.ok();
+    }
+    if child.is_some() {
+        return false;
+    }
+    let (Some(body), Some(label)) = (body, label) else {
+        return false;
+    };
+    normalized_button(&label) == normalized_button(action)
+        && known_notice(&window.title, &body, &label)
+        && native::verify_window_id_foreground(&window.window_id).is_ok_and(|w| w == *window)
 }
 
 pub fn button_name(report: &ModalReport, requested: &str) -> Result<String, String> {
     let label = normalized_button(requested);
-    let mut buttons = report.buttons.iter().filter(|b| normalized_button(&b.name) == label);
-    let button = buttons.next().ok_or("Use an exact control name from the active dialog")?;
+    let mut buttons = report
+        .buttons
+        .iter()
+        .filter(|b| normalized_button(&b.name) == label);
+    let button = buttons
+        .next()
+        .ok_or("Use an exact control name from the active dialog")?;
     if label.is_empty() || buttons.next().is_some() {
         return Err("Use an exact control name from the active dialog".into());
     }
@@ -158,7 +290,9 @@ pub fn inspect(parent: &WindowIdentity) -> Option<ModalReport> {
         .filter(|el| {
             let (nx, ny) = el.center();
             let (x, y) = norm_to_screen(nx, ny, sw, sh);
-            unsafe { GetAncestor(WindowFromPoint(POINT { x, y }), GA_ROOT).0 as isize == window.hwnd }
+            unsafe {
+                GetAncestor(WindowFromPoint(POINT { x, y }), GA_ROOT).0 as isize == window.hwnd
+            }
         })
         .take(24)
         .collect();
@@ -166,12 +300,42 @@ pub fn inspect(parent: &WindowIdentity) -> Option<ModalReport> {
         return None;
     }
     let message = report_message(&window, &buttons);
-    Some(ModalReport { window, buttons, message })
+    Some(ModalReport {
+        window,
+        buttons,
+        message,
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_recognized_notice_text_qualifies_for_low_risk_handling() {
+        assert!(known_notice(
+            "Information",
+            "Operation completed successfully.",
+            "&OK"
+        ));
+        assert!(known_notice(
+            "View settings",
+            "Apply view settings?",
+            "Apply"
+        ));
+        assert!(known_notice("Reminder", "Show tips later?", "Later"));
+        for (title, body, label) in [
+            ("Notice", "Send this document to everyone?", "OK"),
+            ("Information", "Operation complete. Allow access?", "OK"),
+            ("Success", "Operation complete.", "Save"),
+            ("Success", "Operation complete.", "Apply"),
+            ("Security", "Settings updated.", "OK"),
+            ("Notice", "", "OK"),
+            ("Reminder", "Restart later?", "Later"),
+        ] {
+            assert!(!known_notice(title, body, label));
+        }
+    }
 
     fn win(hwnd: isize) -> WindowIdentity {
         WindowIdentity {
@@ -190,8 +354,17 @@ mod tests {
         let parent = win(1);
         assert!(same_instance(&parent, &win(2)));
         assert!(!same_instance(&parent, &parent));
-        assert!(!same_instance(&parent, &WindowIdentity { pid: 9, ..win(2) }));
-        assert!(!same_instance(&parent, &WindowIdentity { create_time: 10, ..win(2) }));
+        assert!(!same_instance(
+            &parent,
+            &WindowIdentity { pid: 9, ..win(2) }
+        ));
+        assert!(!same_instance(
+            &parent,
+            &WindowIdentity {
+                create_time: 10,
+                ..win(2)
+            }
+        ));
     }
 
     #[test]
@@ -199,7 +372,10 @@ mod tests {
         let parent = win(1);
         assert!(owned_by(&parent, 3, |h| Some((h - 1, 42))));
         assert!(!owned_by(&parent, 3, |_| None));
-        assert!(!owned_by(&parent, 3, |h| Some((h - 1, if h == 3 { 8 } else { 42 }))));
+        assert!(!owned_by(&parent, 3, |h| Some((
+            h - 1,
+            if h == 3 { 8 } else { 42 }
+        ))));
         assert!(!owned_by(&parent, 3, |h| Some((5 - h, 42))));
         assert!(dialog_class("#32770", false));
         assert!(dialog_class("NUIDialog", false));
@@ -212,12 +388,23 @@ mod tests {
     fn reports_only_named_buttons_as_untrusted_without_renumbering() {
         let window = win(2);
         let save = UiElement {
-            id: 17, role: "Button".into(), name: "Don't Save".into(),
-            x: 0., y: 0., w: 1., h: 1.,
+            id: 17,
+            role: "Button".into(),
+            name: "Don't Save".into(),
+            x: 0.,
+            y: 0.,
+            w: 1.,
+            h: 1.,
         };
         assert!(named_button(&save));
-        assert!(!named_button(&UiElement { role: "Text".into(), ..save.clone() }));
-        assert!(!named_button(&UiElement { name: "(unnamed)".into(), ..save.clone() }));
+        assert!(!named_button(&UiElement {
+            role: "Text".into(),
+            ..save.clone()
+        }));
+        assert!(!named_button(&UiElement {
+            name: "(unnamed)".into(),
+            ..save.clone()
+        }));
         let report = ModalReport {
             window: window.clone(),
             buttons: vec![save.clone()],
@@ -234,10 +421,18 @@ mod tests {
 
     #[test]
     fn matches_cover_and_close_failures_without_treating_denials_as_prompts() {
-        assert!(is_candidate_error("Control moved, covered, or outside the intended foreground window"));
-        assert!(is_candidate_error("Window still open. Check for unsaved changes"));
-        assert!(is_candidate_error("Foreground changed. Inspect or focus the intended window again."));
+        assert!(is_candidate_error(
+            "Control moved, covered, or outside the intended foreground window"
+        ));
+        assert!(is_candidate_error(
+            "Window still open. Check for unsaved changes"
+        ));
+        assert!(is_candidate_error(
+            "Foreground changed. Inspect or focus the intended window again."
+        ));
         assert!(!is_candidate_error("Cancelled by user"));
-        assert!(!is_candidate_error("Visual click requires the user's request to explicitly name the target"));
+        assert!(!is_candidate_error(
+            "Visual click requires the user's request to explicitly name the target"
+        ));
     }
 }

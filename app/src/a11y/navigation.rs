@@ -270,6 +270,7 @@ pub(crate) fn navigate_control(
     accepted: &mut Option<Instant>,
     deadline: Instant,
     parent: Option<&UiElement>,
+    is_leaf: bool,
 ) -> Result<(), String> {
     struct Apt;
     impl Drop for Apt {
@@ -304,8 +305,9 @@ pub(crate) fn navigate_control(
         if Instant::now() >= deadline {
             return Err("Navigation paused: time budget exhausted".into());
         }
-        if crate::native::verify_window_id_foreground(&w.window_id)?.title != w.title {
-            return Err("Window changed during navigation".into());
+        let live = crate::native::verify_window_id_foreground(&w.window_id)?;
+        if crate::safety::targets::visual(&live.process, &live.title, "") {
+            return Err("Window switched to a sensitive context during navigation".into());
         }
         if let Some(h) = popup {
             if unsafe { GetAncestor(WindowFromPoint(POINT { x, y }), GA_ROOT) } != h {
@@ -419,6 +421,28 @@ pub(crate) fn navigate_control(
             .role
             .as_str()
         {
+            "Button" | "SplitButton" if is_leaf => {
+                if let Ok(toggle) =
+                    hit.GetCurrentPatternAs::<IUIAutomationTogglePattern>(UIA_TogglePatternId)
+                {
+                    let before = toggle.CurrentToggleState().ok();
+                    let query = toggle.clone();
+                    let is_toggled = Box::new(move || {
+                        let cur = query.CurrentToggleState().ok()?;
+                        before.map(|b| cur != b)
+                    });
+                    (is_toggled, Box::new(move || toggle.Toggle().is_ok()))
+                } else if let Ok(invoke) =
+                    hit.GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId)
+                {
+                    (
+                        Box::new(|| Some(false)),
+                        Box::new(move || invoke.Invoke().is_ok()),
+                    )
+                } else {
+                    return Err("Navigation paused: leaf button has no invoke or toggle pattern".into());
+                }
+            }
             "MenuItem" | "ComboBox" => {
                 if let Ok(pattern) = hit.GetCurrentPatternAs::<IUIAutomationExpandCollapsePattern>(
                     UIA_ExpandCollapsePatternId,
@@ -534,11 +558,22 @@ pub(crate) fn navigate_control(
         }
         check()?;
         *attempted = true;
+        let is_invoke_leaf = is_leaf
+            && matches!(el.role.as_str(), "Button" | "SplitButton")
+            && hit
+                .GetCurrentPatternAs::<IUIAutomationTogglePattern>(UIA_TogglePatternId)
+                .is_err();
         let ok = perform();
         if ok {
             *accepted = Some(Instant::now())
         }
         invalidate_cache();
+        if is_invoke_leaf {
+            if ok {
+                return Ok(());
+            }
+            return Err("Navigation paused: leaf button invoke failed".into());
+        }
         for _ in 0..14 {
             if guard.stopped() || crate::safety::is_takeover_triggered() {
                 return Err("Navigation cancelled".into());
@@ -546,8 +581,9 @@ pub(crate) fn navigate_control(
             if Instant::now() >= deadline {
                 break;
             }
-            if crate::native::verify_window_id_foreground(&w.window_id)?.title != w.title {
-                return Err("Window changed during navigation".into());
+            let live = crate::native::verify_window_id_foreground(&w.window_id)?;
+            if crate::safety::targets::visual(&live.process, &live.title, "") {
+                return Err("Window switched to a sensitive context during navigation".into());
             }
             if ready() == Some(true) {
                 return Ok(());

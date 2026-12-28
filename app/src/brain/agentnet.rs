@@ -313,7 +313,10 @@ impl Library {
             self.limit += 8;
         }
         ui.collapsing("Source and license", |ui| {
-            ui.label("OpenCUA AgentNet");
+            ui.hyperlink_to(
+                "OpenCUA AgentNet",
+                "https://huggingface.co/datasets/xlangai/AgentNet",
+            );
             ui.label(LICENSE);
         });
         adapt

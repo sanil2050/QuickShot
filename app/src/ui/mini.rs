@@ -590,8 +590,19 @@ impl QuickShotApp {
                     q_resp.clone().on_hover_cursor(egui::CursorIcon::Grab);
                 }
 
-                // Centered "Control computer" command input
+                // Centered "Control computer" command input (shows live plan status when active)
                 let needs_profile = self.needs_profile();
+                let plan_status = (!needs_profile)
+                    .then(|| self.active_plan_pill_status())
+                    .flatten();
+                let hint_str = if needs_profile {
+                    "Choose Chrome profile, then retry"
+                } else if let Some(ref s) = plan_status {
+                    s.as_str()
+                } else {
+                    "Control computer"
+                };
+                let hint_size = if plan_status.is_some() { 14.5 } else { 18.0 };
                 let text_resp = ui.put(
                     layout.text_rect,
                     egui::TextEdit::singleline(&mut self.command_input)
@@ -601,9 +612,9 @@ impl QuickShotApp {
                         .font(egui::FontId::proportional(18.0))
                         .text_color(BAR_TEXT_FG)
                         .hint_text(
-                            RichText::new(if needs_profile { "Choose Chrome profile, then retry" } else { "Control computer" })
+                            RichText::new(hint_str)
                                 .color(BAR_PLACEHOLDER_FG)
-                                .size(18.0),
+                                .size(hint_size),
                         )
                         .desired_width(layout.text_rect.width())
                         .min_size(layout.text_rect.size())
