@@ -10,9 +10,9 @@ Close any running copy before installing. The installer runs under your Windows 
 
 ## Demo Montage
 
-[![Watch QuickShot AI Montage on YouTube](https://img.youtube.com/vi/Wi-pAqLitR4/maxresdefault.jpg)](https://youtu.be/Wi-pAqLitR4)
+[![Watch QuickShot AI Montage on YouTube](https://img.youtube.com/vi/VWL_DzJv1oA/maxresdefault.jpg)](https://youtu.be/VWL_DzJv1oA)
 
-**[▶ Watch on YouTube](https://youtu.be/Wi-pAqLitR4)** · [Direct MP4 copy](media/QuickShot_Pro_Montage.mp4)
+**[▶ Watch on YouTube](https://youtu.be/VWL_DzJv1oA)** · [Direct MP4 copy](media/QuickShot_Pro_Montage.mp4)
 
 ## What's New in v1.1
 
