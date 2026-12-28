@@ -2,9 +2,9 @@
 
 QuickShot is a Windows desktop assistant written in Rust. Use text or voice to navigate apps, inspect controls, run multi-step visual plans, and annotate the screen. Start in **Guide Only** to see visual overlays and suggestions. Switch to **Act + Guardrails** when you want QuickShot to interact with the foreground window under hardware-backed safety controls.
 
-## Download QuickShot
+## Download QuickShot v1.1.0
 
-Download the latest Windows x64 installer (`QuickShot-1.1.0-Setup.exe`), portable ZIP, and SHA-256 checksums from the **[GitHub Releases](https://github.com/sanil2050/QuickShot/releases)** page.
+[Windows x64 installer (`QuickShot-1.1.0-Setup.exe`)](https://github.com/sanil2050/QuickShot/releases/download/v1.1.0/QuickShot-1.1.0-Setup.exe) · [Portable ZIP (`QuickShot-1.1.0-portable-x64.zip`)](https://github.com/sanil2050/QuickShot/releases/download/v1.1.0/QuickShot-1.1.0-portable-x64.zip) · [SHA-256 checksums (`SHA256SUMS.txt`)](https://github.com/sanil2050/QuickShot/releases/download/v1.1.0/SHA256SUMS.txt)
 
 Close any running copy before installing. The installer runs under your Windows account (`PrivilegesRequired=lowest`) and does not require administrator access. For the portable build, extract the entire ZIP and run `QuickShot.exe`. Both versions share the same local settings (`%APPDATA%\QuickShot`) and memory (`%LOCALAPPDATA%\QuickShot\Brain`) folders. Windows builds are currently unsigned.
 
